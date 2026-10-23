@@ -13,9 +13,6 @@ services:
     volumes:
       - uploads:/app/uploads
       - generated_pdfs:/app/generated_pdfs
-    networks:
-      - portusapp
-      - proxy
 
   db:
     image: postgres:16-alpine
@@ -35,17 +32,8 @@ services:
       timeout: 5s
       retries: 10
       start_period: 10s
-    networks:
-      - portusapp
 
 volumes:
   postgres_data:
   uploads:
   generated_pdfs:
-
-networks:
-  portusapp:
-    driver: bridge
-  proxy:
-    external: true
-    name: school_proxy_network
