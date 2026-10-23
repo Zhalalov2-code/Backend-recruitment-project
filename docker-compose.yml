@@ -1,7 +1,6 @@
 services:
   backend:
     build: .
-    container_name: portus1_fastapi_backend
     restart: unless-stopped
     ports:
       - "${BACKEND_PORT:-8001}:8000"
@@ -16,7 +15,6 @@ services:
 
   db:
     image: postgres:16-alpine
-    container_name: backend-recruitment-project-db-1
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}

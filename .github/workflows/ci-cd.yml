@@ -12,6 +12,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -32,6 +33,11 @@ jobs:
       - name: Prepare env file for Docker Compose
         run: cp .env.docker.example .env
 
+      - name: Clean up stale Docker resources
+        run: |
+          docker rm -f portus1_fastapi_backend backend-recruitment-project-db-1 || true
+          docker network rm school_proxy_network || true
+
       - name: Validate Docker Compose configuration
         run: docker compose --env-file .env config --quiet
 
@@ -46,6 +52,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
     steps:
       - name: Deploy backend to VPS
         uses: appleboy/ssh-action@v1.2.2
@@ -60,5 +67,5 @@ jobs:
             git reset --hard origin/main
             git clean -fd
             cp .env.docker.example .env || true
-            docker compose --env-file .env down
+            docker compose --env-file .env down || true
             docker compose --env-file .env up -d --build
