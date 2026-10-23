@@ -70,12 +70,13 @@ Frontend находится в отдельном GitHub-репозитории.
 
 ## 🚀 Автоматический деплой бэкенда
 
-Workflow для отдельного backend-репозитория собирает контейнер и публикует его в GitHub Container Registry при push в `main`, затем обновляет сервис на VPS по SSH. Добавьте в репозиторий secrets:
+При push в `main` GitHub Actions проверяет проект, затем подключается к VPS по SSH, обновляет checkout из `origin/main` и пересобирает Compose-стек. Добавьте в Repository secrets:
 
-- `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, `VPS_SSH_FINGERPRINT`, `VPS_DEPLOY_PATH`.
-- `GHCR_USERNAME` и `GHCR_TOKEN` с правом `read:packages` для входа VPS в приватный GitHub Container Registry.
+- `VPS_HOST` — адрес VPS.
+- `VPS_USER` — SSH-пользователь.
+- `VPS_PASSWORD` — пароль SSH-пользователя.
 
-На VPS заранее установите Docker Compose, создайте `VPS_DEPLOY_PATH`, положите туда `docker-compose.yml` и заполненный `.env` (по образцу `.env.docker.example`) и убедитесь, что SSH-пользователь может выполнять Docker-команды. Для первого старта запустите в этой директории `docker compose up -d db`. После этого деплой из `main` будет обновлять backend-контейнер, не перезапуская PostgreSQL.
+На VPS установите Docker Compose и клонируйте репозиторий в `/home/zhalalov2/backend-recruitment-project`. В этой папке создайте заполненный `.env` по образцу `.env.docker.example`; SSH-пользователь должен иметь доступ к репозиторию для `git pull` и право выполнять Docker-команды. Деплой выполняет `docker compose down`, затем `docker compose up -d --build`: контейнеры перезапускаются, но данные в именованных Docker volumes сохраняются.
 
 ---
 
