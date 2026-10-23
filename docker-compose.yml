@@ -1,11 +1,32 @@
 services:
+  backend:
+    build: .
+    container_name: portus1_fastapi_backend
+    restart: unless-stopped
+    ports:
+      - "${BACKEND_PORT:-8001}:8000"
+    env_file:
+      - .env
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - uploads:/app/uploads
+      - generated_pdfs:/app/generated_pdfs
+    networks:
+      - portusapp
+      - proxy
+
   db:
     image: postgres:16-alpine
+    container_name: backend-recruitment-project-db-1
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
       POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    ports:
+      - "5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -14,35 +35,17 @@ services:
       timeout: 5s
       retries: 10
       start_period: 10s
-
-  backend:
-    image: ${PORTUS_BACKEND_IMAGE:-portus-backend:local}
-    build: .
-    restart: unless-stopped
-    init: true
-    environment:
-      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
-      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY in .env}
-      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-10080}
-      CORS_ORIGINS: ${CORS_ORIGINS:-*}
-    ports:
-      - "${BACKEND_PORT:-8000}:8000"
-    volumes:
-      - uploads:/app/uploads
-      - generated_pdfs:/app/generated_pdfs
-    depends_on:
-      db:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3)"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 15s
-    security_opt:
-      - no-new-privileges:true
+    networks:
+      - portusapp
 
 volumes:
   postgres_data:
   uploads:
   generated_pdfs:
+
+networks:
+  portusapp:
+    driver: bridge
+  proxy:
+    external: true
+    name: school_proxy_network
