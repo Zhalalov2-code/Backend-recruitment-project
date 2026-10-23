@@ -29,15 +29,18 @@ jobs:
       - name: Check Python syntax
         run: python -m compileall -q app
 
+      - name: Prepare env file for Docker Compose
+        run: cp .env.docker.example .env
+
       - name: Validate Docker Compose configuration
-        run: docker compose --env-file .env.docker.example config --quiet
+        run: docker compose --env-file .env config --quiet
 
       - name: Smoke-test the Compose stack
-        run: docker compose --env-file .env.docker.example up --build -d --wait
+        run: docker compose --env-file .env up --build -d --wait
 
       - name: Stop the Compose stack
         if: always()
-        run: docker compose --env-file .env.docker.example down --volumes --remove-orphans
+        run: docker compose --env-file .env down --volumes --remove-orphans
 
   deploy:
     needs: build
@@ -53,6 +56,9 @@ jobs:
           script: |
             set -eu
             cd /home/zhalalov2/backend-recruitment-project
-            git pull --ff-only origin main
-            docker compose down
-            docker compose up -d --build
+            git fetch origin
+            git reset --hard origin/main
+            git clean -fd
+            cp .env.docker.example .env || true
+            docker compose --env-file .env down
+            docker compose --env-file .env up -d --build
