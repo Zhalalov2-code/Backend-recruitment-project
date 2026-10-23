@@ -1,0 +1,38 @@
+# Python / Virtualenv
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local env files
+.env
+.env.local
+
+# Data / Uploads (managed via Docker volumes)
+uploads/*
+!uploads/.gitkeep
+generated_pdfs/*
+!generated_pdfs/.gitkeep
+*.db
+*.sqlite
+*.sqlite3
+
+# Git & OS
+.git/
+.gitignore
+.github/
+.DS_Store
+Thumbs.db
+
+# Test scripts
+test_submission.py
+README.md
+ARCHITECTURE_GUIDE.md
+run.py
+start.sh
