@@ -1,4 +1,5 @@
 .env
+.env.vps
 .venv/
 venv/
 __pycache__/
