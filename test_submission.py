@@ -1,7 +1,22 @@
 from fastapi.testclient import TestClient
 from app.main import app
+from app.api.v1.endpoints import auth as auth_endpoint
 
 client = TestClient(app)
+
+
+def fake_verify_firebase_id_token(id_token):
+    return {
+        "uid": "test-firebase-uid",
+        "email": "test-user@example.com",
+        "email_verified": id_token == "verified-token",
+        "name": "Иванов Иван",
+    }
+
+
+auth_endpoint.verify_firebase_id_token = fake_verify_firebase_id_token
+auth_endpoint.delete_firebase_user = lambda uid: None
+
 
 def test_api():
     # 1. Health check
@@ -16,27 +31,34 @@ def test_api():
     assert res.status_code == 200
     print(f"Countries loaded: {len(res.json())}")
 
-    import time
-    test_email = f"ivanov_{int(time.time())}@example.com"
-    # 3. Auth register (unified)
-    res = client.post("/api/v1/auth/register", json={
-        "full_name": "Иванов Иван",
-        "email": test_email,
-        "phone": "+37060000000",
-        "password": "secretpassword"
-    })
-    assert res.status_code == 201
-    print("Unified Register OK:", res.json())
+    test_email = "test-user@example.com"
+    res = client.post("/api/v1/auth/firebase", json={"id_token": "unverified-token"})
+    assert res.status_code == 403
+    print("Unverified Firebase email correctly rejected")
 
-    # 4. Auth login (unified)
-    res = client.post("/api/v1/auth/login", json={
-        "login": test_email,
-        "password": "secretpassword"
+    res = client.post("/api/v1/auth/register", json={})
+    assert res.status_code == 410
+    res = client.post("/api/v1/auth/login", json={})
+    assert res.status_code == 410
+
+    # 3. Exchange a verified Firebase ID token for the application JWT
+    res = client.post("/api/v1/auth/firebase", json={
+        "id_token": "verified-token",
+        "full_name": "Иванов Иван",
+        "phone": "+37060000000",
     })
     assert res.status_code == 200
     token = res.json()["access_token"]
     auth_headers = {"Authorization": f"Bearer {token}"}
-    print("Unified Login OK:", res.json())
+    print("Firebase token exchange OK:", res.json())
+
+    from app.core.security import create_access_token
+    legacy_token = create_access_token({"sub": str(res.json()["user_id"])})
+    legacy_response = client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {legacy_token}"},
+    )
+    assert legacy_response.status_code == 401
 
     # 5. Create application with auth
     app_payload = {
@@ -86,6 +108,12 @@ def test_api():
     assert res.status_code == 200
     assert res.json()["success"] is True
     assert res.json()["user"]["full_name"] == "Иванов Иван Иванович (Профиль)"
+    updated_token = res.json()["access_token"]
+    profile_res = client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {updated_token}"},
+    )
+    assert profile_res.status_code == 200
     print("User profile updated successfully (PUT)")
 
     # 9. Cancel application (soft delete -> CANCELLED status)
@@ -134,13 +162,13 @@ def test_api():
     assert res.json()["success"] is True
     print("User account and personal data deleted successfully (DELETE)")
 
-    # 15. Verify login no longer works for deleted user
+    # 15. Verify the legacy password login stays disabled
     res = client.post("/api/v1/auth/login", json={
         "login": test_email,
         "password": "secretpassword"
     })
-    assert res.status_code == 401
-    print("Verified deleted user can no longer log in")
+    assert res.status_code == 410
+    print("Verified legacy password login remains disabled")
 
     print("\nВСЕ ТЕСТЫ НОВОГО БЭКЕНДА (POST, GET, PUT, CANCEL, RESTORE, AUTO-PURGE, DELETE) ПРОЙДЕНЫ УСПЕШНО!")
 

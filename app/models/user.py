@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Boolean, DateTime
+from sqlalchemy import Boolean, DateTime, String
 from sqlalchemy.orm import Mapped, mapped_column
 from datetime import datetime, timezone
 from .base import Base
@@ -15,7 +15,10 @@ class User(Base):
 
     # Основные данные для входа
     email: Mapped[str] = mapped_column(String, unique=True, index=True, nullable=False)
+    firebase_uid: Mapped[str | None] = mapped_column(String(128), unique=True, index=True, nullable=True)
+    email_verified: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     phone: Mapped[str] = mapped_column(String, nullable=True)
+    # Kept for compatibility with the existing schema; passwords are managed by Firebase.
     hashed_password: Mapped[str] = mapped_column(String, nullable=False)
 
     # Персональные данные

@@ -6,15 +6,11 @@ from datetime import datetime
 Единые Pydantic-схемы пользователей (для водителей, HR и менеджеров).
 """
 
-class UserRegister(BaseModel):
-    full_name: str
-    email: EmailStr
+class FirebaseTokenExchange(BaseModel):
+    id_token: str
+    full_name: Optional[str] = None
     phone: Optional[str] = None
-    password: str
 
-class UserLogin(BaseModel):
-    login: str  # email или телефон
-    password: str
 
 class Token(BaseModel):
     access_token: str
@@ -38,8 +34,6 @@ class UserProfileUpdate(BaseModel):
     full_name: Optional[str] = None
     phone: Optional[str] = None
     email: Optional[EmailStr] = None
-    current_password: Optional[str] = None
-    new_password: Optional[str] = None
 
 class AdminUserUpdate(BaseModel):
     full_name: Optional[str] = None
@@ -47,7 +41,6 @@ class AdminUserUpdate(BaseModel):
     email: Optional[EmailStr] = None
     role: Optional[str] = None
     is_active: Optional[bool] = None
-    new_password: Optional[str] = None
 
 class UserProfileDetail(BaseModel):
     id: int

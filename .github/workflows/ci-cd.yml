@@ -66,6 +66,8 @@ jobs:
             git fetch origin
             git reset --hard origin/main
             git clean -fd
-            cp .env.docker.example .env || true
+            if [ ! -f .env ]; then
+              cp .env.docker.example .env
+            fi
             docker compose --env-file .env down || true
             docker compose --env-file .env up -d --build

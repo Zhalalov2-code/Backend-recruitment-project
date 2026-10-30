@@ -1,4 +1,4 @@
-from .user import UserRegister, UserLogin, UserResponse, Token
+from .user import FirebaseTokenExchange, UserResponse, Token
 from .application import (
     ApplicationCreate,
     ApplicationResponse,
@@ -9,8 +9,7 @@ from .application import (
 from .country import CountryItem
 
 __all__ = [
-    "UserRegister",
-    "UserLogin",
+    "FirebaseTokenExchange",
     "UserResponse",
     "Token",
     "ApplicationCreate",

@@ -5,13 +5,14 @@ import json
 import os
 
 from .core.config import settings
-from .core.database import engine
+from .core.database import engine, migrate_firebase_auth_schema
 from .core.websocket import ws_manager
 from .models import Base, User, Application
 from .api.v1.router import api_router
 
 # Создание таблиц при старте (User, Application)
 Base.metadata.create_all(bind=engine)
+migrate_firebase_auth_schema()
 
 app = FastAPI(
     title=settings.PROJECT_NAME,

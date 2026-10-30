@@ -57,6 +57,12 @@ docker compose down
 
 Перед запуском публичного сервиса настройте HTTPS reverse proxy и firewall; не публикуйте PostgreSQL-порт наружу.
 
+### Firebase Authentication
+
+В Firebase Console создайте проект, включите провайдер **Email/Password** и настройте письмо подтверждения. Для backend укажите `FIREBASE_PROJECT_ID` и credentials сервисного аккаунта в `FIREBASE_SERVICE_ACCOUNT_JSON` (JSON в одну строку) в `.env` или секретах окружения. Вместо JSON можно использовать Application Default Credentials; сервисному аккаунту нужны права Firebase Authentication. Не коммитьте приватный ключ.
+
+Frontend регистрирует пользователя и отправляет письмо через Firebase Client SDK. Только после подтверждения email он отправляет Firebase ID token на `POST /api/v1/auth/firebase`; backend проверяет подпись токена и `email_verified`, создаёт локальный профиль и возвращает JWT для API. Старые `POST /api/v1/auth/register` и `/api/v1/auth/login` отключены. Firebase-проект должен быть настроен до включения новой авторизации на frontend.
+
 ---
 
 ## 🌐 Развертывание фронтенда на Netlify
@@ -90,5 +96,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8000
 ```
+
+Перед использованием Firebase-входа заполните `FIREBASE_PROJECT_ID` и `FIREBASE_SERVICE_ACCOUNT_JSON` в `.env`.
 
 Swagger UI: [http://localhost:8000/docs](http://localhost:8000/docs). Для frontend см. README его отдельного репозитория.

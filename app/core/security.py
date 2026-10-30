@@ -56,7 +56,13 @@ def get_current_subject(
     except jwt.InvalidTokenError:
         raise unauthorized from None
 
-    if not isinstance(subject.get("sub"), str) or not subject["sub"]:
+    if (
+        not isinstance(subject.get("sub"), str)
+        or not subject["sub"]
+        or not isinstance(subject.get("firebase_uid"), str)
+        or not subject["firebase_uid"]
+        or subject.get("email_verified") is not True
+    ):
         raise unauthorized
 
     return subject
@@ -73,8 +79,14 @@ def get_optional_current_subject(
             settings.SECRET_KEY,
             algorithms=["HS256"],
         )
-        if isinstance(subject.get("sub"), str) and subject["sub"]:
+        if (
+            isinstance(subject.get("sub"), str)
+            and subject["sub"]
+            and isinstance(subject.get("firebase_uid"), str)
+            and subject["firebase_uid"]
+            and subject.get("email_verified") is True
+        ):
             return subject
-    except Exception:
+    except jwt.InvalidTokenError:
         return None
     return None

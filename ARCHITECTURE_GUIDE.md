@@ -72,7 +72,7 @@ portus litva and latvia/
     │   ├── core/                         # Ядро приложения и глобальные настройки
     │   │   ├── config.py                 # Pydantic Settings, переменные окружения (.env), пути
     │   │   ├── database.py               # SQLAlchemy Engine, SessionLocal, get_db() dependency
-    │   │   └── security.py               # Заготовки для хеширования паролей (bcrypt) и JWT токенов
+    │   │   └── security.py               # Проверка JWT с подтвержденной Firebase-идентичностью
     │   │
     │   ├── models/                       # Модели таблиц базы данных (SQLAlchemy ORM)
     │   │   ├── base.py                   # DeclarativeBase класс
@@ -108,12 +108,7 @@ portus litva and latvia/
 
 ## 🔐 1. Единая аутентификация (`AuthPage.tsx`)
 
-По вашему требованию:
-* **Убрано разделение на отдельные вкладки для водителей и HR**.
-* Вход и регистрация сделаны **в одной форме для всех пользователей**:
-  - **Вход (Login)**: Ввод `Email или телефон` + `Пароль`.
-  - **Регистрация (Register)**: Поля `ФИО`, `Email`, `Номер телефона`, `Пароль`, `Подтверждение пароля`, галочка согласия на обработку данных.
-* Вёрстка адаптивная, с красивыми состояниями фокуса, переключателем видимости пароля (иконка глаза), сообщениями об успехе/ошибке и быстрой ссылкой возврата к анкете.
+Регистрацию и вход выполняет Firebase Authentication на frontend. Backend принимает Firebase ID token, проверяет его подпись и `email_verified`, затем создаёт локальный профиль и возвращает JWT для API. До подтверждения email токен приложения не выдаётся. Роли и профиль хранятся в backend; роль при регистрации всегда `user`.
 
 ---
 
@@ -124,8 +119,9 @@ portus litva and latvia/
 | Метод | URL | Описание | Модуль |
 |---|---|---|---|
 | `GET` | `/health` | Проверка здоровья сервера | `main.py` |
-| `POST` | `/api/v1/auth/register` | Единая регистрация пользователя | `endpoints/auth.py` |
-| `POST` | `/api/v1/auth/login` | Единый вход в систему и получение токена | `endpoints/auth.py` |
+| `POST` | `/api/v1/auth/firebase` | Обмен подтверждённого Firebase ID token на JWT приложения | `endpoints/auth.py` |
+| `POST` | `/api/v1/auth/register` | Отключён; регистрация выполняется через Firebase | `endpoints/auth.py` |
+| `POST` | `/api/v1/auth/login` | Отключён; вход выполняется через Firebase | `endpoints/auth.py` |
 | `GET` | `/api/v1/auth/me` | Данные текущего авторизованного пользователя | `endpoints/auth.py` |
 | `GET` | `/api/v1/countries` | Список 48 стран безопасности Литвы | `endpoints/countries.py` |
 | `POST` | `/api/v1/applications/` | Создание и сохранение новой анкеты | `endpoints/applications.py` |
@@ -137,40 +133,15 @@ portus litva and latvia/
 
 ---
 
-## 🛠️ 3. Пошаговая инструкция для написания логики
+## 🛠️ 3. Интеграция Firebase на фронтенде
 
-Когда вы будете готовы писать логику самостоятельно:
+1. Включите Email/Password provider и шаблон подтверждения email в Firebase Console.
+2. На frontend регистрируйте пользователя через Firebase Client SDK, отправляйте письмо подтверждения и не открывайте приложение до `emailVerified`.
+3. После подтверждения получите свежий Firebase ID token через SDK и отправьте `POST /api/v1/auth/firebase` с JSON `{ "id_token": "...", "full_name": "...", "phone": "..." }`.
+4. Сохраните возвращённый `access_token` для запросов backend API. Он действителен не дольше 60 минут; обновляйте его повторным обменом свежего Firebase ID token.
+5. Backend должен быть настроен через `FIREBASE_PROJECT_ID` и `FIREBASE_SERVICE_ACCOUNT_JSON` (либо Application Default Credentials). Никогда не передавайте service account key в frontend.
 
-### Шаг 1. Реализация хеширования паролей и токенов (Бэкенд)
-1. Откройте `backend/app/core/security.py`.
-2. Подключите хеширование с помощью `bcrypt` или `passlib`:
-   ```python
-   import bcrypt
-
-   def get_password_hash(password: str) -> str:
-       return bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
-
-   def verify_password(plain_password: str, hashed_password: str) -> bool:
-       return bcrypt.checkpw(plain_password.encode('utf-8'), hashed_password.encode('utf-8'))
-   ```
-3. Реализуйте создание JWT токена в `create_access_token(data: dict)`.
-4. В `backend/app/api/v1/endpoints/auth.py`:
-   - В `register`: хешируйте пароль перед сохранением в БД: `hashed_password = get_password_hash(payload.password)`.
-   - В `login`: ищите пользователя по email и проверяйте пароль через `verify_password`.
-
-### Шаг 2. Связка авторизации на фронтенде
-1. В `frontend/src/features/auth/components/AuthPage.tsx`:
-   - При отправке формы входа делайте запрос:
-     ```ts
-     const response = await fetch('http://localhost:8000/api/v1/auth/login', {
-       method: 'POST',
-       headers: { 'Content-Type': 'application/json' },
-       body: JSON.stringify({ email: loginEmail, password: loginPassword })
-     });
-     const data = await response.json();
-     localStorage.setItem('token', data.access_token);
-     ```
-   - При отправке формы регистрации делайте запрос на `/api/v1/auth/register`.
+Пароль, сброс пароля и отправка verification email обрабатываются Firebase. `POST /api/v1/auth/register` и `/login` возвращают `410 Gone`; смена email должна выполняться Firebase с подтверждением нового адреса.
 
 ### Шаг 3. Сохранение анкеты водителя в базу
 1. В `frontend/src/App.tsx` в функции `handleSubmit`:
