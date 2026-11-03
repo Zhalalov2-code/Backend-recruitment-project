@@ -1,59 +1,90 @@
-import os
-import re
+"""
+Анкеты водителей.
+Чтение и изменение — только владелец или HR/admin.
+Подача (POST) допускается и без токена.
+"""
 import json
-from datetime import datetime, timedelta, timezone
-from typing import List, Optional, Any
-from fastapi import APIRouter, Depends, status, HTTPException, Body
+import re
+from datetime import datetime, timezone
+from typing import List, Optional
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ....core.database import get_db
-from ....core.security import get_current_subject, get_optional_current_subject
+from ....core.deps import (
+    CurrentUser,
+    OptionalUser,
+    StaffUser,
+    require_app_access,
+    is_staff,
+)
 from ....core.websocket import ws_manager
 from ....core.config import settings
 from ....models.application import Application
 from ....models.user import User
-from ....schemas.application import ApplicationCreate, ApplicationResponse, ApplicationUpdate
+from ....schemas.application import (
+    ApplicationCreate,
+    ApplicationListItem,
+    ApplicationListPage,
+    ApplicationResponse,
+    ApplicationUpdate,
+    IssuePermitRequest,
+)
+from ....schemas.message import MessageCreate, MessagePage, MessageResponse
 from ....services.pdf_service import generate_lithuania_declaration_pdf, generate_dossier_pdf
-from ....services.storage_service import save_application_media, delete_application_files
+from ....services.storage_service import save_application_media, save_residence_permit_pdf
+from ....services import chat_service
+from ....services.application_service import (
+    ALLOWED_STATUSES,
+    DEFAULT_PERMIT_MESSAGE,
+    apply_application_update,
+    hard_delete_application,
+    purge_expired_cancelled,
+    ws_app_created,
+    ws_app_deleted,
+    ws_app_updated,
+    ws_status_updated,
+)
 
 router = APIRouter()
+
+
+def _get_app_or_404(db: Session, app_id: int) -> Application:
+    app = db.query(Application).filter(Application.id == app_id).first()
+    if not app:
+        raise HTTPException(status_code=404, detail="Application not found")
+    return app
+
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def submit_application(
     data: ApplicationCreate,
+    user: OptionalUser,
     db: Session = Depends(get_db),
-    subject: Optional[dict[str, Any]] = Depends(get_optional_current_subject)
 ):
-    """
-    Подача и сохранение анкеты водителя на получение ВНЖ в PostgreSQL.
-    Если пользователь авторизован, автоматически привязывает анкету к его аккаунту.
-    """
-    # Простая проверка обязательных полей перед сохранением
     if not data.full_name or len(data.full_name.strip()) < 2:
-        raise HTTPException(status_code=400, detail="Укажите фамилию и имя заявителя")
+        raise HTTPException(status_code=400, detail="Please provide the applicant full name")
     if not data.phone or len(data.phone.strip()) < 5:
-        raise HTTPException(status_code=400, detail="Укажите контактный номер телефона")
+        raise HTTPException(status_code=400, detail="Please provide a contact phone number")
     if not data.signature_data or len(data.signature_data.strip()) < 50:
-        raise HTTPException(status_code=400, detail="Анкета не может быть отправлена без цифровой подписи")
+        raise HTTPException(status_code=400, detail="Application cannot be submitted without a digital signature")
 
     email_clean = data.email.lower().strip()
-    user_id = None
-    if subject and "sub" in subject:
-        user_id = int(subject["sub"])
-    else:
-        # Проверяем, зарегистрирован ли пользователь с таким email
-        existing_user = db.query(User).filter(func.lower(User.email) == email_clean).first()
-        if existing_user:
-            user_id = existing_user.id
+    user_id = user.id if user else None
+    if user_id is None:
+        existing = db.query(User).filter(func.lower(User.email) == email_clean).first()
+        if existing:
+            user_id = existing.id
 
     new_app = Application(
         user_id=user_id,
         fee_tier=data.fee_tier,
         full_name=data.full_name,
         phone=data.phone,
-        email=data.email.lower().strip(),
+        email=email_clean,
         birth_date=data.birth_date,
         birth_country=data.birth_country,
         birth_city=data.birth_city,
@@ -71,7 +102,9 @@ async def submit_application(
         lost_citizenship_details=data.lost_citizenship_details,
         lithuania_acquaintances=data.lithuania_acquaintances,
         had_visas_5yr=data.had_visas_5yr,
-        visas_5yr_details=json.dumps([v.model_dump() for v in (data.visas_5yr_details or [])], ensure_ascii=False),
+        visas_5yr_details=json.dumps(
+            [v.model_dump() for v in (data.visas_5yr_details or [])], ensure_ascii=False
+        ),
         had_visa_refusals=data.had_visa_refusals,
         visa_refusals_details=data.visa_refusals_details,
         applied_for_asylum=data.applied_for_asylum,
@@ -87,531 +120,418 @@ async def submit_application(
         has_visa_or_residence=data.has_visa_or_residence,
         visa_or_residence_photo=data.visa_or_residence_photo,
         visa_or_residence_back_photo=data.visa_or_residence_back_photo,
-        status="NEW"
+        status="NEW",
     )
 
     db.add(new_app)
     db.flush()
 
-    # Сохраняем медиафайлы (фото документов, подпись) в папку uploads/applications/app_{id}/
-    # а в базу сохраняем только относительные ссылки на файлы (готово к переносу в S3)
-    media_urls = save_application_media(new_app.id, {
-        "signature_data": data.signature_data,
-        "passport_photo": data.passport_photo,
-        "license_front_photo": data.license_front_photo,
-        "license_back_photo": data.license_back_photo,
-        "police_clearance_photo": data.police_clearance_photo,
-        "visa_or_residence_photo": data.visa_or_residence_photo,
-        "visa_or_residence_back_photo": data.visa_or_residence_back_photo,
-    })
-
-    if "signature_data" in media_urls:
-        new_app.signature_data = media_urls["signature_data"]
-    if "passport_photo" in media_urls:
-        new_app.passport_photo = media_urls["passport_photo"]
-    if "license_front_photo" in media_urls:
-        new_app.license_front_photo = media_urls["license_front_photo"]
-    if "license_back_photo" in media_urls:
-        new_app.license_back_photo = media_urls["license_back_photo"]
-    if "police_clearance_photo" in media_urls:
-        new_app.police_clearance_photo = media_urls["police_clearance_photo"]
-    if "visa_or_residence_photo" in media_urls:
-        new_app.visa_or_residence_photo = media_urls["visa_or_residence_photo"]
-    if "visa_or_residence_back_photo" in media_urls:
-        new_app.visa_or_residence_back_photo = media_urls["visa_or_residence_back_photo"]
+    media_urls = save_application_media(
+        new_app.id,
+        {
+            "signature_data": data.signature_data,
+            "passport_photo": data.passport_photo,
+            "license_front_photo": data.license_front_photo,
+            "license_back_photo": data.license_back_photo,
+            "police_clearance_photo": data.police_clearance_photo,
+            "visa_or_residence_photo": data.visa_or_residence_photo,
+            "visa_or_residence_back_photo": data.visa_or_residence_back_photo,
+        },
+    )
+    for field_name, url in media_urls.items():
+        setattr(new_app, field_name, url)
 
     db.commit()
     db.refresh(new_app)
-
-    # Мгновенная рассылка события создания анкеты через WebSocket
-    await ws_manager.broadcast({
-        "type": "APPLICATION_CREATED",
-        "data": {
-            "id": new_app.id,
-            "full_name": new_app.full_name,
-            "email": new_app.email,
-            "phone": new_app.phone,
-            "status": new_app.status,
-            "fee_tier": new_app.fee_tier,
-            "created_at": new_app.created_at.isoformat() if new_app.created_at else None,
-            "user_id": new_app.user_id,
-        }
-    })
+    await ws_manager.broadcast(ws_app_created(new_app))
 
     return {
         "success": True,
         "application_id": new_app.id,
         "status": new_app.status,
-        "message": f"Анкета #{new_app.id} успешно подана и сохранена в базе данных"
+        "message": f"Анкета #{new_app.id} успешно подана и сохранена в базе данных",
     }
 
-def purge_expired_cancelled_applications(db: Session, days: int = 7) -> int:
-    """
-    Автоматическое безвозвратное удаление анкет со статусом CANCELLED,
-    отмененных более `days` дней назад. Также очищает файлы PDF и вложения.
-    """
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    expired_apps = db.query(Application).filter(
-        Application.status == "CANCELLED",
-        Application.cancelled_at.isnot(None),
-        Application.cancelled_at <= cutoff
-    ).all()
 
-    purged_count = 0
-    for app in expired_apps:
-        # Удаляем PDF-файлы
-        if os.path.exists(settings.PDFS_DIR):
-            for f in os.listdir(settings.PDFS_DIR):
-                if f.startswith(f"Declaration_48_countries_app_{app.id}_") or f.startswith(f"Dossier_MIGRIS_app_{app.id}_"):
-                    try:
-                        os.remove(os.path.join(settings.PDFS_DIR, f))
-                    except OSError:
-                        pass
-        # Удаляем диплом
-        if app.diploma_file_path and os.path.exists(app.diploma_file_path):
-            try:
-                os.remove(app.diploma_file_path)
-            except OSError:
-                pass
+_LIST_COLUMNS = (
+    Application.id,
+    Application.created_at,
+    Application.status,
+    Application.full_name,
+    Application.phone,
+    Application.email,
+    Application.fee_tier,
+    Application.birth_date,
+    Application.birth_citizenship,
+    Application.departure_address,
+    Application.user_id,
+    Application.cancelled_at,
+    Application.has_visa_or_residence,
+    Application.residence_permit_pdf,
+    Application.residence_permit_message,
+    Application.residence_permit_issued_at,
+)
 
-        # Удаляем медиафайлы анкеты (папка uploads/applications/app_{id})
-        delete_application_files(app.id)
 
-        db.delete(app)
-        purged_count += 1
+def _list_page(query, *, limit: int, offset: int) -> ApplicationListPage:
+    total = query.count()
+    rows = (
+        query.with_entities(*_LIST_COLUMNS)
+        .order_by(Application.created_at.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    items = [
+        ApplicationListItem(
+            id=row.id,
+            created_at=row.created_at,
+            status=row.status,
+            full_name=row.full_name,
+            phone=row.phone,
+            email=row.email,
+            fee_tier=row.fee_tier,
+            birth_date=row.birth_date,
+            birth_citizenship=row.birth_citizenship,
+            departure_address=row.departure_address,
+            user_id=row.user_id,
+            cancelled_at=row.cancelled_at,
+            has_visa_or_residence=row.has_visa_or_residence,
+            residence_permit_pdf=row.residence_permit_pdf,
+            residence_permit_message=row.residence_permit_message,
+            residence_permit_issued_at=row.residence_permit_issued_at,
+        )
+        for row in rows
+    ]
+    return ApplicationListPage(
+        items=items,
+        total=total,
+        limit=limit,
+        offset=offset,
+        has_more=(offset + len(items)) < total,
+    )
 
-    if purged_count > 0:
-        db.commit()
 
-    return purged_count
-
-@router.get("", response_model=List[ApplicationResponse])
-def list_applications(db: Session = Depends(get_db)):
-    """
-    Получение списка всех поданных анкет для HR и менеджеров.
-    Автоматически очищает отмененные анкеты старше 7 дней.
-    """
-    purge_expired_cancelled_applications(db, days=7)
-    apps = db.query(Application).order_by(Application.created_at.desc()).all()
-    return apps
-
-@router.get("/my", response_model=List[ApplicationResponse])
-def get_my_applications(
-    subject: dict[str, Any] = Depends(get_current_subject),
-    db: Session = Depends(get_db)
+@router.get("", response_model=ApplicationListPage)
+def list_applications(
+    staff: StaffUser,
+    db: Session = Depends(get_db),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
 ):
-    """
-    Получение всех анкет текущего авторизованного пользователя.
-    Автоматически очищает отмененные анкеты старше 7 дней.
-    """
-    purge_expired_cancelled_applications(db, days=7)
-    user_id = int(subject["sub"])
-    user_email = str(subject.get("email", "")).lower().strip()
+    return _list_page(db.query(Application), limit=limit, offset=offset)
 
-    # Привязываем ранее поданные анкеты с этого email к текущему пользователю
-    if user_email:
+
+@router.get("/my", response_model=ApplicationListPage)
+def get_my_applications(
+    user: CurrentUser,
+    db: Session = Depends(get_db),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+):
+    email = (user.email or "").lower().strip()
+
+    if email:
         db.query(Application).filter(
-            func.lower(Application.email) == user_email,
-            Application.user_id.is_(None)
-        ).update({"user_id": user_id}, synchronize_session=False)
+            func.lower(Application.email) == email,
+            Application.user_id.is_(None),
+        ).update({"user_id": user.id}, synchronize_session=False)
         db.commit()
 
-    apps = db.query(Application).filter(
-        (Application.user_id == user_id) | (func.lower(Application.email) == user_email)
-    ).order_by(Application.created_at.desc()).all()
-    
-    return apps
+    q = db.query(Application).filter(
+        (Application.user_id == user.id) | (func.lower(Application.email) == email)
+    )
+    return _list_page(q, limit=limit, offset=offset)
+
+
+@router.post("/purge-cancelled", status_code=status.HTTP_200_OK)
+def purge_cancelled_applications(
+    staff: StaffUser,
+    db: Session = Depends(get_db),
+    days: int = Query(7, ge=1, le=365),
+):
+    """Hard-delete cancelled applications older than N days (off the list GET path)."""
+    deleted = purge_expired_cancelled(db, days=days)
+    return {"success": True, "deleted": deleted, "days": days}
+
 
 @router.get("/{app_id}")
-def get_application_details(app_id: int, db: Session = Depends(get_db)):
-    """
-    Получение детальной информации по анкете по ID.
-    """
-    app = db.query(Application).filter(Application.id == app_id).first()
-    if not app:
-        raise HTTPException(status_code=404, detail="Анкета не найдена")
+def get_application_details(
+    app_id: int,
+    user: CurrentUser,
+    db: Session = Depends(get_db),
+):
+    app = _get_app_or_404(db, app_id)
+    require_app_access(user, app)
     return app
+
+
+@router.get("/{app_id}/messages", response_model=MessagePage)
+def list_application_messages(
+    app_id: int,
+    user: CurrentUser,
+    db: Session = Depends(get_db),
+    before_id: int | None = None,
+    limit: int = 50,
+):
+    """Legacy alias — prefer GET /api/v1/chat/threads/{id}/messages."""
+    app = _get_app_or_404(db, app_id)
+    require_app_access(user, app)
+    return chat_service.list_messages_page(db, app_id, before_id=before_id, limit=limit)
+
+
+@router.post("/{app_id}/messages", response_model=MessageResponse)
+async def create_application_message(
+    app_id: int,
+    data: MessageCreate,
+    user: CurrentUser,
+    db: Session = Depends(get_db),
+):
+    """Legacy alias — prefer POST /api/v1/chat/threads/{id}/messages."""
+    app = _get_app_or_404(db, app_id)
+    require_app_access(user, app)
+    msg, app = chat_service.create_message(
+        db,
+        app=app,
+        user=user,
+        body=data.body,
+        file_base64=data.file_base64,
+        file_name=data.file_name,
+        issue_permit=data.issue_permit,
+    )
+    payload = chat_service.ws_chat_message(msg, user.full_name, user.role, app.user_id)
+    await ws_manager.notify_application_parties(payload, app_user_id=app.user_id)
+    if msg.is_permit:
+        await ws_manager.notify_application_parties(
+            ws_status_updated(app), app_user_id=app.user_id
+        )
+    return chat_service.message_to_response(msg, user)
+
 
 @router.patch("/{app_id}/status")
 async def update_status(
     app_id: int,
+    staff: StaffUser,
     new_status: str = Body(..., embed=True),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """
-    Изменение статуса анкеты менеджером/HR (NEW, IN_REVIEW, APPROVED, REJECTED).
-    """
-    app = db.query(Application).filter(Application.id == app_id).first()
-    if not app:
-        raise HTTPException(status_code=404, detail="Анкета не найдена")
-    
+    if new_status not in ALLOWED_STATUSES:
+        raise HTTPException(status_code=400, detail="Invalid status")
+
+    app = _get_app_or_404(db, app_id)
     app.status = new_status
-    if new_status == "CANCELLED":
-        app.cancelled_at = datetime.now(timezone.utc)
-    else:
-        app.cancelled_at = None
+    app.cancelled_at = datetime.now(timezone.utc) if new_status == "CANCELLED" else None
     db.commit()
     db.refresh(app)
-
-    # Мгновенная рассылка обновления статуса через WebSocket
-    await ws_manager.broadcast({
-        "type": "STATUS_UPDATED",
-        "data": {
-            "id": app.id,
-            "status": app.status,
-            "user_id": app.user_id,
-            "email": app.email,
-            "full_name": app.full_name,
-            "cancelled_at": app.cancelled_at.isoformat() if app.cancelled_at else None,
-        }
-    })
-
+    await ws_manager.broadcast(ws_status_updated(app))
     return {"success": True, "id": app.id, "new_status": app.status}
+
+
+@router.post("/{app_id}/issue-permit")
+async def issue_residence_permit(
+    app_id: int,
+    data: IssuePermitRequest,
+    staff: StaffUser,
+    db: Session = Depends(get_db),
+):
+    """HR/admin attaches issued residence-permit PDF + message for the driver."""
+    app = _get_app_or_404(db, app_id)
+
+    if app.status == "CANCELLED":
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot issue a residence permit for a cancelled application",
+        )
+
+    if not data.pdf_base64 or not data.pdf_base64.strip():
+        raise HTTPException(status_code=400, detail="PDF file is required")
+
+    saved = save_residence_permit_pdf(app.id, data.pdf_base64.strip())
+    if not saved:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid PDF file. Upload a valid application/pdf document",
+        )
+
+    message = (data.message or "").strip() or DEFAULT_PERMIT_MESSAGE
+    app.residence_permit_pdf = saved
+    app.residence_permit_message = message
+    app.residence_permit_issued_at = datetime.now(timezone.utc)
+    app.status = "PERMIT_ISSUED"
+    app.cancelled_at = None
+
+    db.commit()
+    db.refresh(app)
+    await ws_manager.broadcast(ws_status_updated(app))
+
+    return {
+        "success": True,
+        "id": app.id,
+        "status": app.status,
+        "residence_permit_pdf": app.residence_permit_pdf,
+        "residence_permit_message": app.residence_permit_message,
+        "residence_permit_issued_at": (
+            app.residence_permit_issued_at.isoformat()
+            if app.residence_permit_issued_at
+            else None
+        ),
+        "message": "Residence permit issued successfully",
+    }
+
 
 @router.put("/{app_id}")
 async def update_application(
     app_id: int,
     data: ApplicationUpdate,
+    user: CurrentUser,
     db: Session = Depends(get_db),
-    subject: Optional[dict[str, Any]] = Depends(get_optional_current_subject)
 ):
-    """
-    Обновление данных анкеты (PUT).
-    Доступно владельцу анкеты (водителю) или менеджерам (HR/admin).
-    """
-    app = db.query(Application).filter(Application.id == app_id).first()
-    if not app:
-        raise HTTPException(status_code=404, detail="Анкета не найдена")
+    app = _get_app_or_404(db, app_id)
+    require_app_access(user, app)
 
-    # Проверка прав доступа: если передан токен
-    if subject and "sub" in subject:
-        user_id = int(subject["sub"])
-        user_role = subject.get("role", "user")
-        if user_role not in ["admin", "hr"] and app.user_id != user_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, 
-                detail="У вас нет прав на редактирование этой анкеты"
-            )
+    # Смену статуса обычный пользователь не делает
+    if not is_staff(user) and data.status is not None:
+        data = data.model_copy(update={"status": None})
 
-    # Обновление полей анкеты
-    if data.full_name is not None:
-        app.full_name = data.full_name.strip()
-    if data.phone is not None:
-        app.phone = data.phone.strip()
-    if data.email is not None:
-        app.email = str(data.email).lower().strip()
-    if data.fee_tier is not None:
-        app.fee_tier = data.fee_tier
-    if data.status is not None:
-        app.status = data.status
-
-    if data.birth_date is not None:
-        app.birth_date = data.birth_date
-    if data.birth_country is not None:
-        app.birth_country = data.birth_country
-    if data.birth_city is not None:
-        app.birth_city = data.birth_city
-    if data.birth_citizenship is not None:
-        app.birth_citizenship = data.birth_citizenship
-    if data.previous_citizenship is not None:
-        app.previous_citizenship = data.previous_citizenship
-
-    if data.marital_status is not None:
-        app.marital_status = data.marital_status
-    if data.marital_status_date is not None:
-        app.marital_status_date = data.marital_status_date
-
-    if data.departure_address is not None:
-        app.departure_address = data.departure_address
-    if data.addresses_10yr is not None:
-        app.addresses_10yr = json.dumps([a.model_dump() for a in data.addresses_10yr], ensure_ascii=False)
-
-    if data.education_name is not None:
-        app.education_name = data.education_name
-    if data.education_year is not None:
-        app.education_year = data.education_year
-    if data.education_specialty is not None:
-        app.education_specialty = data.education_specialty
-    if data.diploma_uploaded is not None and not data.diploma_uploaded:
-        app.diploma_file_path = None
-
-    if data.work_experience is not None:
-        app.work_experience = json.dumps([w.model_dump() for w in data.work_experience], ensure_ascii=False)
-
-    if data.lost_citizenship is not None:
-        app.lost_citizenship = data.lost_citizenship
-    if data.lost_citizenship_details is not None:
-        app.lost_citizenship_details = data.lost_citizenship_details
-    if data.lithuania_acquaintances is not None:
-        app.lithuania_acquaintances = data.lithuania_acquaintances
-    if data.had_visas_5yr is not None:
-        app.had_visas_5yr = data.had_visas_5yr
-    if data.visas_5yr_details is not None:
-        app.visas_5yr_details = json.dumps([v.model_dump() for v in data.visas_5yr_details], ensure_ascii=False)
-    if data.had_visa_refusals is not None:
-        app.had_visa_refusals = data.had_visa_refusals
-    if data.visa_refusals_details is not None:
-        app.visa_refusals_details = data.visa_refusals_details
-    if data.applied_for_asylum is not None:
-        app.applied_for_asylum = data.applied_for_asylum
-    if data.asylum_country is not None:
-        app.asylum_country = data.asylum_country
-
-    if data.declaration_purpose is not None:
-        app.declaration_purpose = data.declaration_purpose
-    if data.declaration_date is not None:
-        app.declaration_date = data.declaration_date
-    if data.signature_data is not None:
-        app.signature_data = data.signature_data
-    if data.visited_countries is not None:
-        app.visited_countries = json.dumps(data.visited_countries, ensure_ascii=False)
-
-    # Обновление прикрепленных документов и фотографий с сохранением на диск
-    update_media = {}
-    if data.signature_data is not None:
-        update_media["signature_data"] = data.signature_data
-    if data.passport_photo is not None:
-        update_media["passport_photo"] = data.passport_photo
-    if data.license_front_photo is not None:
-        update_media["license_front_photo"] = data.license_front_photo
-    if data.license_back_photo is not None:
-        update_media["license_back_photo"] = data.license_back_photo
-    if data.police_clearance_photo is not None:
-        update_media["police_clearance_photo"] = data.police_clearance_photo
-    if data.visa_or_residence_photo is not None:
-        update_media["visa_or_residence_photo"] = data.visa_or_residence_photo
-    if data.visa_or_residence_back_photo is not None:
-        update_media["visa_or_residence_back_photo"] = data.visa_or_residence_back_photo
-
-    if update_media:
-        saved_urls = save_application_media(app.id, update_media)
-        for field_name, url in saved_urls.items():
-            setattr(app, field_name, url)
-
-    if data.has_visa_or_residence is not None:
-        app.has_visa_or_residence = data.has_visa_or_residence
-
-    # Удаляем кэшированные файлы PDF для регенерации с новыми данными
-    if os.path.exists(settings.PDFS_DIR):
-        for f in os.listdir(settings.PDFS_DIR):
-            if f.startswith(f"Declaration_48_countries_app_{app.id}_") or f.startswith(f"Dossier_MIGRIS_app_{app.id}_"):
-                try:
-                    os.remove(os.path.join(settings.PDFS_DIR, f))
-                except OSError:
-                    pass
-
+    apply_application_update(app, data)
+    # Invalidate cached PDFs so next download regenerates
+    app.declaration_pdf_path = None
+    app.dossier_pdf_path = None
     db.commit()
     db.refresh(app)
-
-    # Мгновенная рассылка обновления анкеты через WebSocket
-    await ws_manager.broadcast({
-        "type": "APPLICATION_UPDATED",
-        "data": {
-            "id": app.id,
-            "full_name": app.full_name,
-            "email": app.email,
-            "phone": app.phone,
-            "status": app.status,
-            "fee_tier": app.fee_tier,
-            "user_id": app.user_id,
-        }
-    })
-
+    await ws_manager.broadcast(ws_app_updated(app))
     return {
         "success": True,
         "message": f"Анкета #{app.id} успешно обновлена",
-        "application": app
+        "application": app,
     }
+
 
 @router.delete("/{app_id}")
 @router.post("/{app_id}/cancel")
 async def cancel_or_delete_application(
     app_id: int,
+    user: CurrentUser,
     permanent: bool = False,
     db: Session = Depends(get_db),
-    subject: Optional[dict[str, Any]] = Depends(get_optional_current_subject)
 ):
-    """
-    Отмена анкеты: переводит в статус 'CANCELLED' ('Анкета отменена') с фиксацией времени.
-    Через 7 дней анкета будет автоматически и безвозвратно удалена из системы.
-    Если permanent=True (только HR/admin), выполняет немедленное жесткое удаление.
-    """
-    app = db.query(Application).filter(Application.id == app_id).first()
-    if not app:
-        raise HTTPException(status_code=404, detail="Анкета не найдена")
-
-    # Проверка прав доступа:
-    if subject and "sub" in subject:
-        user_id = int(subject["sub"])
-        user_role = subject.get("role", "user")
-        if user_role not in ["admin", "hr"] and app.user_id != user_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, 
-                detail="У вас нет прав на отмену этой анкеты"
-            )
+    app = _get_app_or_404(db, app_id)
+    require_app_access(user, app)
 
     if permanent:
-        user_id = app.user_id
-        deleted_id = app.id
-
-        if os.path.exists(settings.PDFS_DIR):
-            for f in os.listdir(settings.PDFS_DIR):
-                if f.startswith(f"Declaration_48_countries_app_{deleted_id}_") or f.startswith(f"Dossier_MIGRIS_app_{deleted_id}_"):
-                    try:
-                        os.remove(os.path.join(settings.PDFS_DIR, f))
-                    except OSError:
-                        pass
-
-        if app.diploma_file_path and os.path.exists(app.diploma_file_path):
-            try:
-                os.remove(app.diploma_file_path)
-            except OSError:
-                pass
-
-        # Удаляем медиафайлы анкеты
-        delete_application_files(deleted_id)
-
-        db.delete(app)
-        db.commit()
-
-        await ws_manager.broadcast({
-            "type": "APPLICATION_DELETED",
-            "data": {
-                "id": deleted_id,
-                "user_id": user_id,
-            }
-        })
-
+        if not is_staff(user):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Permanent delete is available only to HR/admin",
+            )
+        owner_id = app.user_id
+        deleted_id = hard_delete_application(db, app)
+        await ws_manager.broadcast(ws_app_deleted(deleted_id, owner_id))
         return {
             "success": True,
             "message": f"Анкета #{deleted_id} безвозвратно удалена из базы",
-            "deleted_id": deleted_id
+            "deleted_id": deleted_id,
         }
 
-    # Мягкая отмена: устанавливаем статус CANCELLED
     app.status = "CANCELLED"
     app.cancelled_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(app)
-
-    await ws_manager.broadcast({
-        "type": "STATUS_UPDATED",
-        "data": {
-            "id": app.id,
-            "status": app.status,
-            "user_id": app.user_id,
-            "email": app.email,
-            "full_name": app.full_name,
-            "cancelled_at": app.cancelled_at.isoformat() if app.cancelled_at else None,
-        }
-    })
-
+    await ws_manager.broadcast(ws_status_updated(app))
     return {
         "success": True,
         "message": f"Анкета #{app.id} отменена и будет автоматически удалена через 7 дней",
         "id": app.id,
         "status": app.status,
-        "cancelled_at": app.cancelled_at.isoformat() if app.cancelled_at else None
+        "cancelled_at": app.cancelled_at.isoformat() if app.cancelled_at else None,
     }
+
 
 @router.post("/{app_id}/restore")
 async def restore_application(
     app_id: int,
+    user: CurrentUser,
     db: Session = Depends(get_db),
-    subject: Optional[dict[str, Any]] = Depends(get_optional_current_subject)
 ):
-    """
-    Восстановление отмененной анкеты обратно в активный статус.
-    """
-    app = db.query(Application).filter(Application.id == app_id).first()
-    if not app:
-        raise HTTPException(status_code=404, detail="Анкета не найдена")
+    app = _get_app_or_404(db, app_id)
+    require_app_access(user, app)
 
-    if subject and "sub" in subject:
-        user_id = int(subject["sub"])
-        user_role = subject.get("role", "user")
-        if user_role not in ["admin", "hr"] and app.user_id != user_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, 
-                detail="У вас нет прав на восстановление этой анкеты"
-            )
-
-    app.status = "IN_REVIEW" if (subject and subject.get("role") in ["admin", "hr"]) else "NEW"
+    app.status = "IN_REVIEW" if is_staff(user) else "NEW"
     app.cancelled_at = None
     db.commit()
     db.refresh(app)
-
-    await ws_manager.broadcast({
-        "type": "STATUS_UPDATED",
-        "data": {
-            "id": app.id,
-            "status": app.status,
-            "user_id": app.user_id,
-            "email": app.email,
-            "full_name": app.full_name,
-            "cancelled_at": None,
-        }
-    })
-
+    await ws_manager.broadcast(ws_status_updated(app))
     return {
         "success": True,
         "message": f"Анкета #{app.id} успешно восстановлена",
         "id": app.id,
-        "status": app.status
+        "status": app.status,
     }
+
+
+def _pdf_response(
+    db: Session,
+    app: Application,
+    kind: str,
+    download: bool,
+) -> FileResponse:
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+
+    clean_name = re.sub(r"[^a-zA-Z0-9а-яА-ЯёЁ]", "_", app.full_name or "applicant")
+    if kind == "declaration":
+        filename = f"Declaration_48_countries_app_{app.id}_{clean_name}.pdf"
+        path = f"{settings.PDFS_DIR}/{filename}"
+        cached = app.declaration_pdf_path
+        generator = generate_lithuania_declaration_pdf
+        cache_attr = "declaration_pdf_path"
+    else:
+        filename = f"Dossier_MIGRIS_app_{app.id}_{clean_name}.pdf"
+        path = f"{settings.PDFS_DIR}/{filename}"
+        cached = app.dossier_pdf_path
+        generator = generate_dossier_pdf
+        cache_attr = "dossier_pdf_path"
+
+    if cached and os.path.isfile(cached):
+        path = cached
+    elif os.path.isfile(path) and cached == path:
+        pass
+    else:
+        # CPU-heavy ReportLab off the event-loop thread when called from async paths;
+        # sync routes still benefit from reuse via cache on subsequent hits.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(generator, app, path).result()
+        setattr(app, cache_attr, path)
+        db.commit()
+
+    disposition = "attachment" if download else "inline"
+    return FileResponse(
+        path=path,
+        filename=filename,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
+    )
+
 
 @router.get("/{app_id}/declaration-pdf")
 def download_declaration_pdf(
-    app_id: int, 
+    app_id: int,
+    user: CurrentUser,
     download: bool = False,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """
-    Скачивание или просмотр официального бланка 48 стран Департамента миграции Литвы с подписью.
-    """
-    app = db.query(Application).filter(Application.id == app_id).first()
-    if not app:
-        raise HTTPException(status_code=404, detail="Анкета не найдена")
+    app = _get_app_or_404(db, app_id)
+    require_app_access(user, app)
+    return _pdf_response(db, app, "declaration", download)
 
-    pdf_dir = settings.PDFS_DIR
-    os.makedirs(pdf_dir, exist_ok=True)
-    clean_name = re.sub(r'[^a-zA-Z0-9а-яА-ЯёЁ]', '_', app.full_name)
-    pdf_path = os.path.join(pdf_dir, f"Declaration_48_countries_app_{app.id}_{clean_name}.pdf")
-
-    generate_lithuania_declaration_pdf(app, pdf_path)
-
-    disposition = "attachment" if download else "inline"
-    return FileResponse(
-        path=pdf_path,
-        filename=f"Declaration_48_countries_app_{app.id}_{clean_name}.pdf",
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'{disposition}; filename="Declaration_48_countries_app_{app.id}.pdf"'}
-    )
 
 @router.get("/{app_id}/dossier-pdf")
 def download_dossier_pdf(
-    app_id: int, 
+    app_id: int,
+    user: CurrentUser,
     download: bool = False,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """
-    Скачивание или просмотр сводного досье на ВНЖ (MIGRIS) со всеми 14 вопросами.
-    """
-    app = db.query(Application).filter(Application.id == app_id).first()
-    if not app:
-        raise HTTPException(status_code=404, detail="Анкета не найдена")
-
-    pdf_dir = settings.PDFS_DIR
-    os.makedirs(pdf_dir, exist_ok=True)
-    clean_name = re.sub(r'[^a-zA-Z0-9а-яА-ЯёЁ]', '_', app.full_name)
-    pdf_path = os.path.join(pdf_dir, f"Dossier_MIGRIS_app_{app.id}_{clean_name}.pdf")
-
-    generate_dossier_pdf(app, pdf_path)
-
-    disposition = "attachment" if download else "inline"
-    return FileResponse(
-        path=pdf_path,
-        filename=f"Dossier_MIGRIS_app_{app.id}_{clean_name}.pdf",
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'{disposition}; filename="Dossier_MIGRIS_app_{app.id}.pdf"'}
-    )
+    app = _get_app_or_404(db, app_id)
+    require_app_access(user, app)
+    return _pdf_response(db, app, "dossier", download)

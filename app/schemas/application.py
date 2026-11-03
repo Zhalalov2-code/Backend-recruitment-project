@@ -64,6 +64,37 @@ class ApplicationCreate(BaseModel):
     visa_or_residence_photo: Optional[str] = None
     visa_or_residence_back_photo: Optional[str] = None
 
+class ApplicationListItem(BaseModel):
+    """Lean row for dashboard lists (no heavy media TEXT columns)."""
+    id: int
+    created_at: Optional[datetime] = None
+    status: Optional[str] = "NEW"
+    full_name: Optional[str] = None
+    phone: Optional[str] = None
+    email: Optional[str] = None
+    fee_tier: Optional[str] = None
+    birth_date: Optional[str] = None
+    birth_citizenship: Optional[str] = None
+    departure_address: Optional[str] = None
+    user_id: Optional[int] = None
+    cancelled_at: Optional[datetime] = None
+    has_visa_or_residence: Optional[bool] = False
+    residence_permit_pdf: Optional[str] = None
+    residence_permit_message: Optional[str] = None
+    residence_permit_issued_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+
+class ApplicationListPage(BaseModel):
+    items: List[ApplicationListItem]
+    total: int
+    limit: int
+    offset: int
+    has_more: bool
+
+
 class ApplicationResponse(BaseModel):
     id: int
     created_at: Optional[datetime] = None
@@ -84,9 +115,17 @@ class ApplicationResponse(BaseModel):
     has_visa_or_residence: Optional[bool] = False
     visa_or_residence_photo: Optional[str] = None
     visa_or_residence_back_photo: Optional[str] = None
+    residence_permit_pdf: Optional[str] = None
+    residence_permit_message: Optional[str] = None
+    residence_permit_issued_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
+
+
+class IssuePermitRequest(BaseModel):
+    pdf_base64: str
+    message: Optional[str] = None
 
 class ApplicationUpdate(BaseModel):
     fee_tier: Optional[str] = None

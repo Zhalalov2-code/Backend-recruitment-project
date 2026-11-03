@@ -11,12 +11,16 @@ class Application(Base):
     __tablename__ = "applications"
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
-    created_at: Mapped[datetime | None] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
-    status: Mapped[str | None] = mapped_column(String, default="NEW")  # NEW, IN_REVIEW, APPROVED, REJECTED, CANCELLED
-    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime | None] = mapped_column(
+        DateTime,
+        default=lambda: datetime.now(timezone.utc),
+        index=True,
+    )
+    status: Mapped[str | None] = mapped_column(String, default="NEW", index=True)  # NEW, IN_REVIEW, APPROVED, REJECTED, CANCELLED, PERMIT_ISSUED
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
 
     # Связь с зарегистрированным пользователем (если авторизован)
-    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
 
     # 1. Пошлина
     fee_tier: Mapped[str | None] = mapped_column(String, nullable=True)  # standard_160 / urgent_320
@@ -77,3 +81,8 @@ class Application(Base):
     # 10. Сгенерированные файлы PDF
     declaration_pdf_path: Mapped[str | None] = mapped_column(String, nullable=True)
     dossier_pdf_path: Mapped[str | None] = mapped_column(String, nullable=True)
+
+    # 11. Issued residence permit (ВНЖ) from HR
+    residence_permit_pdf: Mapped[str | None] = mapped_column(Text, nullable=True)
+    residence_permit_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    residence_permit_issued_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

@@ -114,22 +114,25 @@ portus litva and latvia/
 
 ## 🧭 2. Маршруты API (Swagger UI: `http://localhost:8000/docs`)
 
-Все эндпоинты разделены по контроллерам в `backend/app/api/v1/endpoints/`:
+Актуальные эндпоинты (см. также `SECURITY_NOTES.md`):
 
-| Метод | URL | Описание | Модуль |
+| Метод | URL | Кто | Описание |
 |---|---|---|---|
-| `GET` | `/health` | Проверка здоровья сервера | `main.py` |
-| `POST` | `/api/v1/auth/firebase` | Обмен подтверждённого Firebase ID token на JWT приложения | `endpoints/auth.py` |
-| `POST` | `/api/v1/auth/register` | Отключён; регистрация выполняется через Firebase | `endpoints/auth.py` |
-| `POST` | `/api/v1/auth/login` | Отключён; вход выполняется через Firebase | `endpoints/auth.py` |
-| `GET` | `/api/v1/auth/me` | Данные текущего авторизованного пользователя | `endpoints/auth.py` |
-| `GET` | `/api/v1/countries` | Список 48 стран безопасности Литвы | `endpoints/countries.py` |
-| `POST` | `/api/v1/applications/` | Создание и сохранение новой анкеты | `endpoints/applications.py` |
-| `GET` | `/api/v1/applications/` | Получение списка всех поданных анкет (для HR) | `endpoints/applications.py` |
-| `GET` | `/api/v1/applications/{id}/pdf/questionnaire` | Скачивание PDF анкеты (Анкета 1) | `endpoints/applications.py` |
-| `GET` | `/api/v1/applications/{id}/pdf/declaration` | Скачивание PDF декларации 48 стран (Анкета 2) | `endpoints/applications.py` |
+| `GET` | `/health` | все | Healthcheck |
+| `POST` | `/api/v1/auth/firebase` | все | Firebase ID token → JWT |
+| `GET` | `/api/v1/auth/me` | user | Профиль |
+| `GET` | `/api/v1/countries` | все | 48 стран |
+| `POST` | `/api/v1/applications` | опционально auth | Подача анкеты |
+| `GET` | `/api/v1/applications` | HR/admin | Все анкеты |
+| `GET` | `/api/v1/applications/my` | user | Мои анкеты |
+| `GET` | `/api/v1/applications/{id}` | владелец/HR | Детали |
+| `PATCH` | `/api/v1/applications/{id}/status` | HR/admin | Статус |
+| `GET` | `/api/v1/applications/{id}/declaration-pdf` | владелец/HR | PDF 48 стран |
+| `GET` | `/api/v1/applications/{id}/dossier-pdf` | владелец/HR | PDF досье |
+| `GET` | `/api/v1/media?path=&token=` | владелец/HR | Защищённые файлы |
+| `WS` | `/ws?token=` | user | Realtime без ПДн в payload |
 
-*(Для обратной совместимости роуты также продублированы с префиксом `/api/...`)*.
+Роуты продублированы с префиксом `/api/...`.
 
 ---
 

@@ -62,7 +62,7 @@ jobs:
           password: ${{ secrets.VPS_PASSWORD }}
           script: |
             set -eu
-            cd /home/zhalalov2/backend-recruitment-project
+            cd /home/deploy/portus-recruitment-backend
             git fetch origin
             git reset --hard origin/main
             git clean -fd

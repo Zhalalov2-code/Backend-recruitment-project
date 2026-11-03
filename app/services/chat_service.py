@@ -1,0 +1,726 @@
+"""
+Чат по заявкам: сообщения, курсоры прочтения, rate-limit, WS-пейлоады.
+"""
+from __future__ import annotations
+
+import time
+from collections import defaultdict, deque
+from datetime import datetime, timezone
+from typing import Deque, Dict, List, Optional, Tuple
+
+from fastapi import HTTPException
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from ..core.config import settings
+from ..core.deps import is_staff
+from ..models.application import Application
+from ..models.message import ApplicationChatRead, ApplicationMessage
+from ..models.user import User
+from ..schemas.message import (
+    ChatContact,
+    ChatThreadResponse,
+    MessagePage,
+    MessageResponse,
+    UnreadSummary,
+)
+from .application_service import DEFAULT_PERMIT_MESSAGE
+from .storage_service import save_chat_attachment, save_chat_upload, save_residence_permit_pdf
+
+# user_id -> timestamps of recent sends
+_RATE_BUCKETS: Dict[int, Deque[float]] = defaultdict(deque)
+CHAT_RATE_LIMIT_PER_MINUTE = settings.CHAT_RATE_LIMIT_PER_MINUTE
+CHAT_PAGE_DEFAULT = 50
+CHAT_PAGE_MAX = 100
+
+
+def enforce_chat_rate_limit(user_id: int) -> None:
+    from ..core.redis_client import get_redis
+
+    redis = get_redis()
+    if redis is not None:
+        try:
+            key = f"chat:rate:{user_id}"
+            pipe = redis.pipeline()
+            pipe.incr(key)
+            pipe.expire(key, 60, nx=True)
+            count, _ = pipe.execute()
+            if int(count) > CHAT_RATE_LIMIT_PER_MINUTE:
+                raise HTTPException(
+                    status_code=429, detail="Too many messages. Please wait a minute"
+                )
+            return
+        except HTTPException:
+            raise
+        except Exception:
+            pass  # fall through to in-process limiter
+
+    now = time.time()
+    bucket = _RATE_BUCKETS[user_id]
+    while bucket and now - bucket[0] > 60:
+        bucket.popleft()
+    if len(bucket) >= CHAT_RATE_LIMIT_PER_MINUTE:
+        raise HTTPException(status_code=429, detail="Too many messages. Please wait a minute")
+    bucket.append(now)
+
+
+def message_to_response(msg: ApplicationMessage, sender: User | None) -> MessageResponse:
+    return MessageResponse(
+        id=msg.id,
+        application_id=msg.application_id,
+        sender_id=msg.sender_id,
+        sender_name=sender.full_name if sender else None,
+        sender_role=sender.role if sender else None,
+        body=None if msg.deleted_at else msg.body,
+        attachment_path=None if msg.deleted_at else msg.attachment_path,
+        attachment_name=None if msg.deleted_at else msg.attachment_name,
+        attachment_mime=None if msg.deleted_at else msg.attachment_mime,
+        attachment_size=None if msg.deleted_at else msg.attachment_size,
+        is_permit=bool(msg.is_permit) and not bool(msg.deleted_at),
+        created_at=msg.created_at,
+        updated_at=msg.updated_at,
+        deleted_at=msg.deleted_at,
+    )
+
+
+def ws_chat_message(
+    message: ApplicationMessage,
+    sender_name: str | None,
+    sender_role: str | None,
+    app_user_id: int | None,
+) -> dict:
+    return {
+        "type": "CHAT_MESSAGE",
+        "data": {
+            "id": message.id,
+            "application_id": message.application_id,
+            "sender_id": message.sender_id,
+            "sender_name": sender_name,
+            "sender_role": sender_role,
+            "body": message.body,
+            "attachment_path": message.attachment_path,
+            "attachment_name": message.attachment_name,
+            "attachment_mime": message.attachment_mime,
+            "attachment_size": message.attachment_size,
+            "is_permit": message.is_permit,
+            "created_at": message.created_at.isoformat() if message.created_at else None,
+            "user_id": app_user_id,
+            "status": "PERMIT_ISSUED" if message.is_permit else None,
+        },
+    }
+
+
+def ws_unread_ping(user_id: int, application_id: int, total_unread: int) -> dict:
+    return {
+        "type": "CHAT_UNREAD",
+        "data": {
+            "user_id": user_id,
+            "application_id": application_id,
+            "total_unread": total_unread,
+        },
+    }
+
+
+def ws_chat_message_updated(
+    message: ApplicationMessage,
+    sender_name: str | None,
+    sender_role: str | None,
+    app_user_id: int | None,
+) -> dict:
+    payload = ws_chat_message(message, sender_name, sender_role, app_user_id)
+    payload["type"] = "CHAT_MESSAGE_UPDATED"
+    return payload
+
+
+def ws_chat_message_deleted(
+    message: ApplicationMessage,
+    app_user_id: int | None,
+) -> dict:
+    return {
+        "type": "CHAT_MESSAGE_DELETED",
+        "data": {
+            "id": message.id,
+            "application_id": message.application_id,
+            "user_id": app_user_id,
+            "deleted_at": message.deleted_at.isoformat() if message.deleted_at else None,
+        },
+    }
+
+
+def get_message_or_404(db: Session, app_id: int, message_id: int) -> ApplicationMessage:
+    msg = (
+        db.query(ApplicationMessage)
+        .filter(
+            ApplicationMessage.id == message_id,
+            ApplicationMessage.application_id == app_id,
+        )
+        .first()
+    )
+    if not msg:
+        raise HTTPException(status_code=404, detail="Message not found")
+    return msg
+
+
+def can_mutate_message(user: User, msg: ApplicationMessage) -> bool:
+    if is_staff(user):
+        return True
+    return msg.sender_id == user.id
+
+
+def update_message(
+    db: Session,
+    *,
+    msg: ApplicationMessage,
+    user: User,
+    body: str,
+) -> ApplicationMessage:
+    if msg.deleted_at:
+        raise HTTPException(status_code=400, detail="Cannot edit a deleted message")
+    if not can_mutate_message(user, msg):
+        raise HTTPException(status_code=403, detail="You can only edit your own messages")
+    text = (body or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Message text is required")
+    if msg.is_permit:
+        raise HTTPException(status_code=400, detail="Residence permit messages cannot be edited")
+
+    msg.body = text
+    msg.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(msg)
+    return msg
+
+
+def soft_delete_message(
+    db: Session,
+    *,
+    msg: ApplicationMessage,
+    user: User,
+) -> ApplicationMessage:
+    if msg.deleted_at:
+        return msg
+    if not can_mutate_message(user, msg):
+        raise HTTPException(status_code=403, detail="You can only delete your own messages")
+
+    msg.deleted_at = datetime.now(timezone.utc)
+    msg.updated_at = msg.deleted_at
+    # Hide content for readers; keep row for audit
+    db.commit()
+    db.refresh(msg)
+    return msg
+
+
+def clear_thread(
+    db: Session,
+    *,
+    app: Application,
+    user: User,
+) -> int:
+    """Soft-delete all messages in a thread. Owner or staff."""
+    if not (is_staff(user) or (app.user_id is not None and app.user_id == user.id)):
+        raise HTTPException(status_code=403, detail="You cannot delete this chat")
+
+    now = datetime.now(timezone.utc)
+    updated = (
+        db.query(ApplicationMessage)
+        .filter(
+            ApplicationMessage.application_id == app.id,
+            ApplicationMessage.deleted_at.is_(None),
+        )
+        .update(
+            {"deleted_at": now, "updated_at": now},
+            synchronize_session=False,
+        )
+    )
+    db.commit()
+    return int(updated or 0)
+
+
+def accessible_applications(db: Session, user: User) -> List[Application]:
+    q = db.query(Application)
+    if is_staff(user):
+        return q.order_by(Application.id.desc()).all()
+    return (
+        q.filter(Application.user_id == user.id)
+        .order_by(Application.id.desc())
+        .all()
+    )
+
+
+def get_read_cursor(db: Session, application_id: int, user_id: int) -> Optional[ApplicationChatRead]:
+    return (
+        db.query(ApplicationChatRead)
+        .filter(
+            ApplicationChatRead.application_id == application_id,
+            ApplicationChatRead.user_id == user_id,
+        )
+        .first()
+    )
+
+
+def unread_count_for_app(db: Session, application_id: int, user_id: int) -> int:
+    cursor = get_read_cursor(db, application_id, user_id)
+    last_id = cursor.last_read_message_id if cursor else 0
+    q = db.query(func.count(ApplicationMessage.id)).filter(
+        ApplicationMessage.application_id == application_id,
+        ApplicationMessage.deleted_at.is_(None),
+        ApplicationMessage.sender_id != user_id,
+    )
+    if last_id:
+        q = q.filter(ApplicationMessage.id > last_id)
+    return int(q.scalar() or 0)
+
+
+def unread_counts_by_app(
+    db: Session,
+    user: User,
+    application_ids: Optional[List[int]] = None,
+) -> Dict[int, int]:
+    """Batch unread counts for accessible apps (optional id filter)."""
+    if application_ids is not None and not application_ids:
+        return {}
+
+    cursor_sq = (
+        db.query(
+            ApplicationChatRead.application_id.label("application_id"),
+            func.coalesce(ApplicationChatRead.last_read_message_id, 0).label("last_read"),
+        )
+        .filter(ApplicationChatRead.user_id == user.id)
+        .subquery()
+    )
+
+    q = (
+        db.query(
+            ApplicationMessage.application_id,
+            func.count(ApplicationMessage.id),
+        )
+        .outerjoin(cursor_sq, cursor_sq.c.application_id == ApplicationMessage.application_id)
+        .filter(
+            ApplicationMessage.deleted_at.is_(None),
+            ApplicationMessage.sender_id != user.id,
+            ApplicationMessage.id > func.coalesce(cursor_sq.c.last_read, 0),
+        )
+    )
+
+    if application_ids is not None:
+        q = q.filter(ApplicationMessage.application_id.in_(application_ids))
+    elif not is_staff(user):
+        q = q.filter(ApplicationMessage.application_id.in_(
+            db.query(Application.id).filter(Application.user_id == user.id)
+        ))
+
+    rows = q.group_by(ApplicationMessage.application_id).all()
+    return {int(app_id): int(cnt) for app_id, cnt in rows}
+
+
+def total_unread(db: Session, user: User) -> int:
+    return int(sum(unread_counts_by_app(db, user).values()))
+
+
+def total_unread_for_users(
+    db: Session,
+    user_ids: List[int],
+) -> Dict[int, int]:
+    """Batch total unread for multiple users (WS notify path)."""
+    if not user_ids:
+        return {}
+
+    users = (
+        db.query(User)
+        .filter(User.id.in_(user_ids), User.is_active.is_(True))
+        .all()
+    )
+    result: Dict[int, int] = {uid: 0 for uid in user_ids}
+    for u in users:
+        result[u.id] = total_unread(db, u)
+    return result
+
+
+def mark_read(
+    db: Session,
+    app: Application,
+    user: User,
+    message_id: int | None = None,
+) -> ApplicationChatRead:
+    if message_id is None:
+        latest = (
+            db.query(ApplicationMessage.id)
+            .filter(
+                ApplicationMessage.application_id == app.id,
+                ApplicationMessage.deleted_at.is_(None),
+            )
+            .order_by(ApplicationMessage.id.desc())
+            .first()
+        )
+        message_id = latest[0] if latest else 0
+
+    row = get_read_cursor(db, app.id, user.id)
+    now = datetime.now(timezone.utc)
+    if not row:
+        row = ApplicationChatRead(
+            application_id=app.id,
+            user_id=user.id,
+            last_read_message_id=message_id,
+            last_read_at=now,
+        )
+        db.add(row)
+    else:
+        current = row.last_read_message_id or 0
+        if message_id >= current:
+            row.last_read_message_id = message_id
+            row.last_read_at = now
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def list_messages_page(
+    db: Session,
+    app_id: int,
+    *,
+    before_id: int | None = None,
+    limit: int = CHAT_PAGE_DEFAULT,
+) -> MessagePage:
+    limit = max(1, min(limit, CHAT_PAGE_MAX))
+    # Soft-deleted rows stay in history as placeholders
+    q = (
+        db.query(ApplicationMessage, User)
+        .outerjoin(User, User.id == ApplicationMessage.sender_id)
+        .filter(ApplicationMessage.application_id == app_id)
+    )
+    if before_id:
+        q = q.filter(ApplicationMessage.id < before_id)
+
+    rows = (
+        q.order_by(ApplicationMessage.id.desc())
+        .limit(limit + 1)
+        .all()
+    )
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    rows.reverse()  # chronological for UI
+    items = [message_to_response(msg, sender) for msg, sender in rows]
+    next_before = items[0].id if has_more and items else None
+    return MessagePage(items=items, has_more=has_more, next_before_id=next_before)
+
+
+def _message_preview(msg: ApplicationMessage) -> str | None:
+    if msg.body:
+        return msg.body[:160]
+    if msg.attachment_name:
+        return f"📎 {msg.attachment_name}"
+    if msg.attachment_path:
+        return "📎 Attachment"
+    return None
+
+
+def build_threads(db: Session, user: User) -> List[ChatThreadResponse]:
+    """Only applications with at least one active message appear in the chat list."""
+    # Latest active message id per application (single aggregate query)
+    latest_ids_sq = (
+        db.query(
+            ApplicationMessage.application_id.label("application_id"),
+            func.max(ApplicationMessage.id).label("max_id"),
+        )
+        .filter(ApplicationMessage.deleted_at.is_(None))
+        .group_by(ApplicationMessage.application_id)
+        .subquery()
+    )
+
+    q = (
+        db.query(Application, ApplicationMessage, User)
+        .join(latest_ids_sq, latest_ids_sq.c.application_id == Application.id)
+        .join(ApplicationMessage, ApplicationMessage.id == latest_ids_sq.c.max_id)
+        .outerjoin(User, User.id == ApplicationMessage.sender_id)
+    )
+    if not is_staff(user):
+        q = q.filter(Application.user_id == user.id)
+
+    rows = q.all()
+    if not rows:
+        return []
+
+    app_ids = [app.id for app, _, _ in rows]
+    unread_map = unread_counts_by_app(db, user, app_ids)
+
+    threads: List[ChatThreadResponse] = []
+    for app, last_msg, last_sender in rows:
+        threads.append(
+            ChatThreadResponse(
+                application_id=app.id,
+                full_name=app.full_name,
+                email=app.email,
+                phone=app.phone,
+                status=app.status,
+                unread_count=unread_map.get(app.id, 0),
+                last_message_id=last_msg.id,
+                last_message_body=_message_preview(last_msg),
+                last_message_at=last_msg.created_at,
+                last_sender_role=last_sender.role if last_sender else None,
+            )
+        )
+
+    def _sort_key(t: ChatThreadResponse):
+        ts = t.last_message_at
+        if ts is None:
+            return (0, datetime.min)
+        if ts.tzinfo is not None:
+            ts = ts.replace(tzinfo=None)
+        return (1, ts)
+
+    threads.sort(key=_sort_key, reverse=True)
+    return threads
+
+
+def unread_summary(db: Session, user: User) -> UnreadSummary:
+    threads = [t for t in build_threads(db, user) if t.unread_count > 0]
+    return UnreadSummary(
+        total_unread=sum(t.unread_count for t in threads),
+        threads=threads,
+    )
+
+
+def list_contacts(db: Session, user: User) -> List[ChatContact]:
+    """Users available to start a chat with (batch queries, no per-row N+1)."""
+    if is_staff(user):
+        # Latest application id per driver
+        latest_app_sq = (
+            db.query(
+                Application.user_id.label("user_id"),
+                func.max(Application.id).label("max_app_id"),
+            )
+            .filter(Application.user_id.isnot(None))
+            .group_by(Application.user_id)
+            .subquery()
+        )
+        active_chat_sq = (
+            db.query(ApplicationMessage.application_id)
+            .filter(ApplicationMessage.deleted_at.is_(None))
+            .distinct()
+            .subquery()
+        )
+        rows = (
+            db.query(User, Application, active_chat_sq.c.application_id)
+            .join(latest_app_sq, latest_app_sq.c.user_id == User.id)
+            .join(Application, Application.id == latest_app_sq.c.max_app_id)
+            .outerjoin(
+                active_chat_sq,
+                active_chat_sq.c.application_id == Application.id,
+            )
+            .filter(User.role == "user", User.is_active.is_(True))
+            .order_by(User.full_name.asc())
+            .all()
+        )
+        return [
+            ChatContact(
+                user_id=driver.id,
+                full_name=driver.full_name,
+                email=driver.email,
+                phone=driver.phone,
+                role=driver.role,
+                application_id=app.id,
+                application_status=app.status,
+                has_active_chat=active_id is not None,
+            )
+            for driver, app, active_id in rows
+        ]
+
+    # Driver → HR / admin contacts; chat opens on driver's latest application
+    own_app = (
+        db.query(Application)
+        .filter(Application.user_id == user.id)
+        .order_by(Application.id.desc())
+        .first()
+    )
+    has_chat = False
+    if own_app:
+        has_chat = (
+            db.query(ApplicationMessage.id)
+            .filter(
+                ApplicationMessage.application_id == own_app.id,
+                ApplicationMessage.deleted_at.is_(None),
+            )
+            .first()
+            is not None
+        )
+    staff_users = (
+        db.query(User)
+        .filter(User.role.in_(("hr", "admin")), User.is_active.is_(True))
+        .order_by(User.full_name.asc())
+        .all()
+    )
+    return [
+        ChatContact(
+            user_id=staff.id,
+            full_name=staff.full_name,
+            email=staff.email,
+            phone=staff.phone,
+            role=staff.role,
+            application_id=own_app.id if own_app else None,
+            application_status=own_app.status if own_app else None,
+            has_active_chat=has_chat,
+        )
+        for staff in staff_users
+    ]
+
+
+def open_thread_for_user(
+    db: Session,
+    *,
+    current: User,
+    target_user_id: int,
+    application_id: int | None = None,
+) -> ChatThreadResponse:
+    """Resolve/open a chat thread for the selected contact (no message yet)."""
+    target = db.query(User).filter(User.id == target_user_id, User.is_active.is_(True)).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    if is_staff(current):
+        if target.role != "user":
+            raise HTTPException(status_code=400, detail="Select a driver to start a chat")
+        q = db.query(Application).filter(Application.user_id == target.id)
+        if application_id is not None:
+            q = q.filter(Application.id == application_id)
+        app = q.order_by(Application.id.desc()).first()
+        if not app:
+            raise HTTPException(status_code=404, detail="No application found for this user")
+    else:
+        if target.role not in ("hr", "admin"):
+            raise HTTPException(status_code=400, detail="Select an HR contact to start a chat")
+        app = (
+            db.query(Application)
+            .filter(Application.user_id == current.id)
+            .order_by(Application.id.desc())
+            .first()
+        )
+        if not app:
+            raise HTTPException(
+                status_code=400,
+                detail="Submit an application before starting a chat",
+            )
+
+    return ChatThreadResponse(
+        application_id=app.id,
+        full_name=app.full_name or target.full_name,
+        email=app.email or target.email,
+        phone=app.phone or target.phone,
+        status=app.status,
+        unread_count=unread_count_for_app(db, app.id, current.id),
+        last_message_id=None,
+        last_message_body=None,
+        last_message_at=None,
+        last_sender_role=None,
+    )
+
+
+def create_message(
+    db: Session,
+    *,
+    app: Application,
+    user: User,
+    body: str | None,
+    file_base64: str | None = None,
+    file_bytes: bytes | None = None,
+    file_mime: str | None = None,
+    file_name: str | None = None,
+    issue_permit: bool = False,
+) -> Tuple[ApplicationMessage, Application]:
+    enforce_chat_rate_limit(user.id)
+
+    text = (body or "").strip() or None
+    has_file = bool(file_base64) or bool(file_bytes)
+    if not text and not has_file:
+        raise HTTPException(status_code=400, detail="Message text or attachment is required")
+
+    if issue_permit and not is_staff(user):
+        raise HTTPException(
+            status_code=403,
+            detail="Only HR or administrators can issue a residence permit",
+        )
+    if issue_permit and app.status == "CANCELLED":
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot issue a residence permit for a cancelled application",
+        )
+
+    attachment_path = None
+    attachment_mime = None
+    attachment_size = None
+    attachment_name = (file_name or "").strip() or None
+
+    if file_bytes is not None:
+        saved = save_chat_upload(app.id, file_bytes, file_mime or "application/octet-stream")
+        if not saved:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid attachment. Allowed: JPEG, PNG, WebP, PDF",
+            )
+        attachment_path, attachment_mime, attachment_size = saved
+    elif file_base64:
+        saved_b64 = save_chat_attachment(app.id, file_base64.strip())
+        if not saved_b64:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid attachment. Allowed: JPEG, PNG, WebP, PDF",
+            )
+        attachment_path, attachment_mime = saved_b64
+        attachment_size = None
+
+    if issue_permit:
+        if not attachment_path or attachment_mime != "application/pdf":
+            raise HTTPException(
+                status_code=400,
+                detail="Issuing a residence permit requires a PDF attachment",
+            )
+        if file_base64:
+            permit_copy = save_residence_permit_pdf(app.id, file_base64.strip())
+        else:
+            # re-save bytes under stable residence_permit key
+            from .storage_service import save_bytes_as_key
+            permit_copy = save_bytes_as_key(
+                app.id, file_bytes or b"", "residence_permit", "application/pdf"
+            )
+        if not permit_copy:
+            raise HTTPException(status_code=400, detail="Failed to save residence permit PDF")
+        if not text:
+            text = DEFAULT_PERMIT_MESSAGE
+        app.residence_permit_pdf = permit_copy
+        app.residence_permit_message = text
+        app.residence_permit_issued_at = datetime.now(timezone.utc)
+        app.status = "PERMIT_ISSUED"
+        app.cancelled_at = None
+
+    msg = ApplicationMessage(
+        application_id=app.id,
+        sender_id=user.id,
+        body=text,
+        attachment_path=attachment_path,
+        attachment_name=attachment_name,
+        attachment_mime=attachment_mime,
+        attachment_size=attachment_size,
+        is_permit=issue_permit,
+    )
+    db.add(msg)
+    db.flush()
+
+    # Sender auto-reads up to this message (same transaction)
+    now = datetime.now(timezone.utc)
+    cursor = get_read_cursor(db, app.id, user.id)
+    if not cursor:
+        db.add(
+            ApplicationChatRead(
+                application_id=app.id,
+                user_id=user.id,
+                last_read_message_id=msg.id,
+                last_read_at=now,
+            )
+        )
+    else:
+        cursor.last_read_message_id = msg.id
+        cursor.last_read_at = now
+
+    db.commit()
+    db.refresh(msg)
+    db.refresh(app)
+    return msg, app

@@ -29,6 +29,7 @@ from ....core.security import (
     get_current_subject,
     hash_password,
 )
+from ....core.deps import CurrentUser
 
 router = APIRouter()
 
@@ -36,7 +37,7 @@ router = APIRouter()
 def register():
     raise HTTPException(
         status_code=status.HTTP_410_GONE,
-        detail="Регистрация выполняется через Firebase Authentication",
+        detail="Registration is handled by Firebase Authentication",
     )
 
 
@@ -44,7 +45,7 @@ def register():
 def login():
     raise HTTPException(
         status_code=status.HTTP_410_GONE,
-        detail="Вход выполняется через Firebase Authentication",
+        detail="Sign-in is handled by Firebase Authentication",
     )
 
 
@@ -55,7 +56,7 @@ def firebase_token_exchange(data: FirebaseTokenExchange, db: Session = Depends(g
     except InvalidFirebaseToken:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Недействительный или истекший Firebase ID token",
+            detail="Invalid or expired Firebase ID token",
         ) from None
     except FirebaseConfigurationError as exc:
         raise HTTPException(
@@ -71,7 +72,7 @@ def firebase_token_exchange(data: FirebaseTokenExchange, db: Session = Depends(g
     if claims.get("email_verified") is not True:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Сначала подтвердите адрес электронной почты в Firebase",
+            detail="Please verify your email address in Firebase first",
         )
 
     uid = claims.get("uid")
@@ -79,14 +80,14 @@ def firebase_token_exchange(data: FirebaseTokenExchange, db: Session = Depends(g
     if not isinstance(uid, str) or not uid or not isinstance(email_claim, str):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="В Firebase ID token отсутствуют обязательные данные пользователя",
+            detail="Firebase ID token is missing required user data",
         )
 
     email = email_claim.lower().strip()
     if "@" not in email:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="В Firebase ID token указан некорректный адрес электронной почты",
+            detail="Firebase ID token contains an invalid email address",
         )
 
     user = db.query(User).filter(User.firebase_uid == uid).first()
@@ -95,7 +96,7 @@ def firebase_token_exchange(data: FirebaseTokenExchange, db: Session = Depends(g
         if email_user is not None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="Этот email уже связан с другим аккаунтом",
+                detail="This email is already linked to another account",
             )
         name_claim = claims.get("name")
         full_name = data.full_name or (
@@ -123,7 +124,7 @@ def firebase_token_exchange(data: FirebaseTokenExchange, db: Session = Depends(g
         if email_user is not None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="Этот email уже связан с другим аккаунтом",
+                detail="This email is already linked to another account",
             )
         if user.email != email:
             user.email = email
@@ -135,7 +136,7 @@ def firebase_token_exchange(data: FirebaseTokenExchange, db: Session = Depends(g
     if not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Аккаунт уже не активный",
+            detail="This account is inactive",
         )
 
     db.query(Application).filter(
@@ -151,7 +152,7 @@ def firebase_token_exchange(data: FirebaseTokenExchange, db: Session = Depends(g
         if existing_user is None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="Не удалось создать аккаунт: email уже используется",
+                detail="Could not create account: email is already in use",
             ) from None
         user = existing_user
 
@@ -190,11 +191,11 @@ def get_current_user_profile(
     try:
         user_id = int(subject["sub"])
     except (KeyError, ValueError):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверный идентификатор в токене")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid user id in token")
 
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
     # Считаем заявки пользователя
     total_apps = db.query(Application).filter(Application.user_id == user.id).count()
@@ -232,23 +233,23 @@ def update_profile(
     try:
         user_id = int(subject["sub"])
     except (KeyError, ValueError):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверный идентификатор в токене")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid user id in token")
 
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
     if data.email is not None and str(data.email).lower().strip() != user.email:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Смена email выполняется через Firebase с повторным подтверждением",
+            detail="Email changes must be done in Firebase with re-verification",
         )
 
     # Обновление ФИО
     if data.full_name is not None:
         trimmed_name = data.full_name.strip()
         if not trimmed_name:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Имя не может быть пустым")
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Name cannot be empty")
         user.full_name = trimmed_name
 
     # Обновление телефона
@@ -296,16 +297,16 @@ async def delete_profile(
     try:
         user_id = int(subject["sub"])
     except (KeyError, ValueError):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверный идентификатор в токене")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid user id in token")
 
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
     if not user.firebase_uid:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Аккаунт не связан с Firebase Authentication",
+            detail="Account is not linked to Firebase Authentication",
         )
 
     try:
@@ -364,19 +365,18 @@ async def delete_profile(
 def admin_update_user(
     target_id: int,
     data: AdminUserUpdate,
-    subject: dict[str, Any] = Depends(get_current_subject),
+    admin: CurrentUser,
     db: Session = Depends(get_db)
 ):
     """
     Обновление профиля любого пользователя администратором.
     """
-    current_role = subject.get("role", "user")
-    if current_role != "admin":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Только администратор может изменять других пользователей")
+    if admin.role != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only an administrator can update other users")
 
     user = db.query(User).filter(User.id == target_id).first()
     if not user:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
     if data.full_name is not None:
         user.full_name = data.full_name.strip()
@@ -387,7 +387,7 @@ def admin_update_user(
         if new_email != user.email:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Смена email выполняется через Firebase с повторным подтверждением",
+                detail="Email changes must be done in Firebase with re-verification",
             )
     if data.role is not None:
         user.role = data.role
@@ -412,22 +412,20 @@ def admin_update_user(
 @router.delete("/users/{target_id}")
 async def admin_delete_user(
     target_id: int,
-    subject: dict[str, Any] = Depends(get_current_subject),
+    admin: CurrentUser,
     db: Session = Depends(get_db)
 ):
     """
     Удаление любого пользователя администратором.
     """
-    current_role = subject.get("role", "user")
-    current_user_id = int(subject.get("sub", 0))
-    if current_role != "admin":
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Только администратор может удалять пользователей")
-    if current_user_id == target_id:
-        raise HTTPException(status_code=400, detail="Для удаления своего профиля используйте DELETE /profile")
+    if admin.role != "admin":
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only an administrator can delete users")
+    if admin.id == target_id:
+        raise HTTPException(status_code=400, detail="To delete your own profile, use DELETE /profile")
 
     user = db.query(User).filter(User.id == target_id).first()
     if not user:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
     # Удаляем заявки и файлы пользователя
     apps = db.query(Application).filter(Application.user_id == user.id).all()

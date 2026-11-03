@@ -40,22 +40,59 @@ docker compose up -d --build
 
 Используйте длинный случайный `SECRET_KEY`, задайте одинаковый `POSTGRES_PASSWORD` и пароль в `DATABASE_URL`, а в `CORS_ORIGINS` перечислите домены frontend через запятую. Пароль в URL должен состоять из URL-безопасных символов. PostgreSQL не публикуется на хост; данные БД, загрузки и PDF хранятся в отдельных Docker volumes.
 
-### Доступные адреса бэкенда:
-- **API Swagger Документация**: `http://<IP-сервера>:8000/docs`
-- **Проверка здоровья (Healthcheck)**: `http://<IP-сервера>:8000/health`
-- **Медиафайлы и документы**: `http://<IP-сервера>:8000/uploads/`
-- **WebSocket для уведомлений**: `ws://<IP-сервера>:8000/ws`
+### Доступные адреса
+- **Nginx Proxy Manager (админка)**: `http://<IP-сервера>:81`  
+  Первый вход: `admin@example.com` / `changeme` — сразу смените пароль.
+- **Backend локально на сервере**: `http://127.0.0.1:8000` (не открыт в интернет)
+- **Публичный API** — через NPM, например `https://api.portus-logistics.de`
+
+### Настройка Proxy Host в NPM
+1. DNS A-запись домена API → IP VPS.
+2. В NPM: **Hosts → Proxy Hosts → Add Proxy Host**
+   - Domain: `api.portus-logistics.de` (ваш домен)
+   - Scheme: `http`
+   - Forward Hostname / IP: `backend`
+   - Forward Port: `8000`
+   - включить **Websockets Support** (нужно для `/ws`)
+   - включить **Block Common Exploits**
+3. Вкладка **SSL**: Request a new SSL Certificate (Let's Encrypt), Force SSL, HTTP/2.
+4. В `.env` backend:
+   - `CORS_ORIGINS=https://ваш-фронт.netlify.app` (или домен фронта)
+   - `FRONTEND_URL=https://ваш-фронт...`
+5. На фронте (Netlify / GitHub Actions):  
+   `VITE_API_URL=https://api.portus-logistics.de`  
+   `VITE_WS_URL=wss://api.portus-logistics.de/ws`
+
+Firewall: откройте **80, 443, 81**; PostgreSQL и `8000` наружу не публикуйте.
 
 ### Управление Docker:
 ```bash
 # Просмотр логов бэкенда
 docker compose logs -f backend
 
+# Логи Nginx Proxy Manager
+docker compose logs -f nginx-proxy-manager
+
 # Остановка контейнеров
 docker compose down
 ```
 
-Перед запуском публичного сервиса настройте HTTPS reverse proxy и firewall; не публикуйте PostgreSQL-порт наружу.
+### Email при офлайн-чате
+
+Если получатель не подключён по WebSocket, backend шлёт письмо на его email (SMTP). В `.env` задайте:
+
+```bash
+FRONTEND_URL=https://portus.lt
+SMTP_HOST=smtp.example.com
+SMTP_PORT=587
+SMTP_USER=...
+SMTP_PASSWORD=...
+SMTP_FROM=noreply@portus.lt
+SMTP_TLS=true
+# CHAT_EMAIL_THROTTLE_MINUTES=15
+```
+
+Без `SMTP_HOST` чат работает как раньше, письма просто не отправляются. Не чаще одного письма на пару (получатель + заявка) за окно throttle.
 
 ### Firebase Authentication
 

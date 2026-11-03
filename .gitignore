@@ -14,3 +14,7 @@ uploads/*
 !uploads/.gitkeep
 generated_pdfs/*
 !generated_pdfs/.gitkeep
+
+# Test artifacts
+test_acl.db
+test_acl.db-journal
