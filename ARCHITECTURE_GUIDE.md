@@ -22,7 +22,7 @@ portus litva and latvia/
 │   ├── src/
 │   │   ├── shared/                       # Переиспользуемый уровень приложения
 │   │   │   ├── types/                    # Интерфейсы TypeScript
-│   │   │   │   ├── auth.ts               # Типы авторизации (User, LoginCredentials, RegisterData)
+│   │   │   │   ├── auth.ts               # Типы авторизации (AuthSession, UserProfile)
 │   │   │   │   ├── application.ts        # Типы анкеты (FormData, AddressItem, WorkItem, VisaItem)
 │   │   │   │   └── index.ts              # Реэкспорт типов
 │   │   │   ├── stores/                   # Глобальные persistent-хранилища (Zustand + LocalStorage)
@@ -32,7 +32,7 @@ portus litva and latvia/
 │   │   │   ├── constants/                # Константы приложения
 │   │   │   │   └── countries.ts          # Реестр 48 стран безопасности Литвы (LT, EN, RU)
 │   │   │   └── ui/                       # Общие UI-компоненты
-│   │   │       ├── Header.tsx            # Навигационная шапка (Анкета / HR Кабинет / Вход)
+│   │   │       ├── Header.tsx            # Навигационная шапка (Анкета / Кабинет менеджера / Вход)
 │   │   │       ├── ProgressBar.tsx       # Интерактивный прогресс 6 шагов
 │   │   │       └── SignaturePad.tsx      # Canvas для рисования подписи пальцем/мышью
 │   │   │
@@ -52,7 +52,7 @@ portus litva and latvia/
 │   │   │   │   └── utils/
 │   │   │   │       ├── validation.ts           # Простая пошаговая валидация (без сторонних библиотек)
 │   │   │   │       └── api.ts                  # Простая функция отправки анкеты на FastAPI бэкенд
-│   │   │   ├── admin/                    # Фича: Панель HR рекрутера
+│   │   │   ├── admin/                    # Фича: Панель менеджера
 │   │   │   │   └── components/
 │   │   │   │       └── AdminDashboard.tsx      # Кабинет рекрутера со списком заявок и сменой статусов
 │   │   │   └── dashboard/                # Фича: Кабинет водителя / соискателя
@@ -100,7 +100,7 @@ portus litva and latvia/
     │   │
     │   └── main.py                       # Точка входа FastAPI приложения, CORS, подключение роутеров
     ├── portal.db                         # SQLite база данных
-    ├── test_submission.py                # Скрипт автоматического тестирования эндпоинтов
+    ├── tests/                            # pytest (ACL, chat, …)
     └── requirements.txt                  # Зависимости Python
 ```
 
@@ -123,13 +123,13 @@ portus litva and latvia/
 | `GET` | `/api/v1/auth/me` | user | Профиль |
 | `GET` | `/api/v1/countries` | все | 48 стран |
 | `POST` | `/api/v1/applications` | опционально auth | Подача анкеты |
-| `GET` | `/api/v1/applications` | HR/admin | Все анкеты |
+| `GET` | `/api/v1/applications` | manager/admin | Все анкеты |
 | `GET` | `/api/v1/applications/my` | user | Мои анкеты |
-| `GET` | `/api/v1/applications/{id}` | владелец/HR | Детали |
-| `PATCH` | `/api/v1/applications/{id}/status` | HR/admin | Статус |
-| `GET` | `/api/v1/applications/{id}/declaration-pdf` | владелец/HR | PDF 48 стран |
-| `GET` | `/api/v1/applications/{id}/dossier-pdf` | владелец/HR | PDF досье |
-| `GET` | `/api/v1/media?path=&token=` | владелец/HR | Защищённые файлы |
+| `GET` | `/api/v1/applications/{id}` | владелец/менеджер | Детали |
+| `PATCH` | `/api/v1/applications/{id}/status` | manager/admin | Статус |
+| `GET` | `/api/v1/applications/{id}/declaration-pdf` | владелец/менеджер | PDF 48 стран |
+| `GET` | `/api/v1/applications/{id}/dossier-pdf` | владелец/менеджер | PDF досье |
+| `GET` | `/api/v1/media?path=&token=` | владелец/менеджер | Защищённые файлы |
 | `WS` | `/ws?token=` | user | Realtime без ПДн в payload |
 
 Роуты продублированы с префиксом `/api/...`.

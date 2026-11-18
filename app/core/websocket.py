@@ -234,7 +234,7 @@ class ConnectionManager:
         app_user_id: int | None,
         extra_user_ids: set[int] | None = None,
     ):
-        """HR/admin + владелец заявки (+ опционально другие user_id)."""
+        """Manager/admin + владелец заявки (+ опционально другие user_id)."""
         extras = extra_user_ids or set()
         envelope = {
             "kind": "parties",

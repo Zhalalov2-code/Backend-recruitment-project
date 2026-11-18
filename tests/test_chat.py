@@ -233,3 +233,224 @@ def test_message_crud_update_and_delete(client: TestClient, db: Session):
     assert deleted.status_code == 200
     assert deleted.json()["deleted_at"] is not None
     assert deleted.json()["body"] is None
+
+
+def test_staff_open_thread_shows_contact_user_name_not_form_name(
+    client: TestClient, db: Session
+):
+    """Application.full_name can differ from the driver's account — list must use contact."""
+    driver = _make_user(db, email="driver.peer@test.com")
+    driver.full_name = "Driver Account"
+    db.commit()
+    hr = _make_user(db, email="hr.peer@test.com", role="hr")
+    hr.full_name = "Manager Account"
+    db.commit()
+
+    app_row = _make_app(db, driver)
+    app_row.full_name = "Manager Account"  # stale/wrong form name (the bug we fixed)
+    app_row.email = hr.email
+    db.commit()
+
+    opened = client.post(
+        "/api/v1/chat/threads",
+        headers={"Authorization": f"Bearer {_token(hr)}"},
+        json={"user_id": driver.id, "application_id": app_row.id},
+    )
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["full_name"] == "Driver Account"
+    assert opened.json()["application_id"] == app_row.id
+
+    threads = client.get(
+        "/api/v1/chat/threads",
+        headers={"Authorization": f"Bearer {_token(hr)}"},
+    )
+    assert threads.status_code == 200
+    mine = [t for t in threads.json() if t["application_id"] == app_row.id]
+    assert mine
+    assert mine[0]["full_name"] == "Driver Account"
+
+
+def test_driver_open_thread_shows_manager_name_not_own(
+    client: TestClient, db: Session
+):
+    driver = _make_user(db, email="driver.open@test.com")
+    driver.full_name = "I Am Driver"
+    db.commit()
+    hr = _make_user(db, email="hr.open@test.com", role="hr")
+    hr.full_name = "I Am Manager"
+    db.commit()
+    app_row = _make_app(db, driver)
+
+    opened = client.post(
+        "/api/v1/chat/threads",
+        headers={"Authorization": f"Bearer {_token(driver)}"},
+        json={"user_id": hr.id, "application_id": app_row.id},
+    )
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["full_name"] == "I Am Manager"
+    assert opened.json()["full_name"] != driver.full_name
+
+    threads = client.get(
+        "/api/v1/chat/threads",
+        headers={"Authorization": f"Bearer {_token(driver)}"},
+    )
+    assert threads.status_code == 200
+    mine = [t for t in threads.json() if t["application_id"] == app_row.id]
+    assert mine
+    assert mine[0]["full_name"] == "I Am Manager"
+
+
+def test_empty_opened_thread_survives_refresh(client: TestClient, db: Session):
+    driver = _make_user(db, email="driver.empty@test.com")
+    hr = _make_user(db, email="hr.empty@test.com", role="hr")
+    app_row = _make_app(db, driver)
+
+    opened = client.post(
+        "/api/v1/chat/threads",
+        headers={"Authorization": f"Bearer {_token(hr)}"},
+        json={"user_id": driver.id, "application_id": app_row.id},
+    )
+    assert opened.status_code == 200
+
+    threads = client.get(
+        "/api/v1/chat/threads",
+        headers={"Authorization": f"Bearer {_token(hr)}"},
+    )
+    assert threads.status_code == 200
+    mine = [t for t in threads.json() if t["application_id"] == app_row.id]
+    assert mine, "empty opened chat must stay in the list after refresh"
+    assert mine[0]["last_message_body"] is None
+
+
+def test_delete_thread_hard_removes_messages_and_cursors(
+    client: TestClient, db: Session
+):
+    from app.models.message import ApplicationChatRead, ApplicationMessage
+
+    driver = _make_user(db, email="driver.del@test.com")
+    hr = _make_user(db, email="hr.del@test.com", role="hr")
+    app_row = _make_app(db, driver)
+    headers_hr = {"Authorization": f"Bearer {_token(hr)}"}
+
+    client.post(
+        "/api/v1/chat/threads",
+        headers=headers_hr,
+        json={"user_id": driver.id, "application_id": app_row.id},
+    )
+    send = client.post(
+        f"/api/v1/chat/threads/{app_row.id}/messages",
+        headers=headers_hr,
+        json={"body": "to be wiped"},
+    )
+    assert send.status_code == 200
+    assert db.query(ApplicationMessage).filter(
+        ApplicationMessage.application_id == app_row.id
+    ).count() >= 1
+    assert db.query(ApplicationChatRead).filter(
+        ApplicationChatRead.application_id == app_row.id
+    ).count() >= 1
+
+    deleted = client.delete(
+        f"/api/v1/chat/threads/{app_row.id}",
+        headers=headers_hr,
+    )
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["success"] is True
+    assert deleted.json()["deleted_count"] >= 1
+
+    db.expire_all()
+    assert (
+        db.query(ApplicationMessage)
+        .filter(ApplicationMessage.application_id == app_row.id)
+        .count()
+        == 0
+    ), "messages must be hard-deleted, not soft-deleted"
+    assert (
+        db.query(ApplicationChatRead)
+        .filter(ApplicationChatRead.application_id == app_row.id)
+        .count()
+        == 0
+    ), "read cursors must be removed so chat leaves the list"
+
+    threads_hr = client.get("/api/v1/chat/threads", headers=headers_hr)
+    assert threads_hr.status_code == 200
+    assert all(t["application_id"] != app_row.id for t in threads_hr.json())
+
+    threads_driver = client.get(
+        "/api/v1/chat/threads",
+        headers={"Authorization": f"Bearer {_token(driver)}"},
+    )
+    assert threads_driver.status_code == 200
+    assert all(t["application_id"] != app_row.id for t in threads_driver.json())
+
+
+def test_driver_thread_title_from_last_other_sender_without_peer(
+    client: TestClient, db: Session
+):
+    """If peer_user_id was never saved, fall back to the other party's messages."""
+    from app.models.message import ApplicationChatRead
+
+    driver = _make_user(db, email="driver.fallback@test.com")
+    driver.full_name = "Driver Name"
+    db.commit()
+    hr = _make_user(db, email="hr.fallback@test.com", role="hr")
+    hr.full_name = "Manager From Messages"
+    db.commit()
+    app_row = _make_app(db, driver)
+
+    send = client.post(
+        f"/api/v1/chat/threads/{app_row.id}/messages",
+        headers={"Authorization": f"Bearer {_token(hr)}"},
+        json={"body": "hello from hr"},
+    )
+    assert send.status_code == 200
+
+    # Simulate legacy open cursor without peer_user_id
+    db.query(ApplicationChatRead).filter(
+        ApplicationChatRead.user_id == driver.id,
+        ApplicationChatRead.application_id == app_row.id,
+    ).delete(synchronize_session=False)
+    db.add(
+        ApplicationChatRead(
+            application_id=app_row.id,
+            user_id=driver.id,
+            last_read_message_id=0,
+            peer_user_id=None,
+        )
+    )
+    db.commit()
+
+    threads = client.get(
+        "/api/v1/chat/threads",
+        headers={"Authorization": f"Bearer {_token(driver)}"},
+    )
+    assert threads.status_code == 200
+    mine = [t for t in threads.json() if t["application_id"] == app_row.id]
+    assert mine
+    assert mine[0]["full_name"] == "Manager From Messages"
+
+
+def test_open_thread_persists_peer_user_id(client: TestClient, db: Session):
+    from app.models.message import ApplicationChatRead
+
+    driver = _make_user(db, email="driver.peerid@test.com")
+    hr = _make_user(db, email="hr.peerid@test.com", role="hr")
+    app_row = _make_app(db, driver)
+
+    res = client.post(
+        "/api/v1/chat/threads",
+        headers={"Authorization": f"Bearer {_token(driver)}"},
+        json={"user_id": hr.id},
+    )
+    assert res.status_code == 200
+
+    row = (
+        db.query(ApplicationChatRead)
+        .filter(
+            ApplicationChatRead.user_id == driver.id,
+            ApplicationChatRead.application_id == app_row.id,
+        )
+        .first()
+    )
+    assert row is not None
+    assert row.peer_user_id == hr.id

@@ -3,7 +3,7 @@ from typing import Optional
 from datetime import datetime
 
 """
-Единые Pydantic-схемы пользователей (для водителей, HR и менеджеров).
+Единые Pydantic-схемы пользователей (для водителей и менеджеров).
 """
 
 class FirebaseTokenExchange(BaseModel):
@@ -41,15 +41,3 @@ class AdminUserUpdate(BaseModel):
     email: Optional[EmailStr] = None
     role: Optional[str] = None
     is_active: Optional[bool] = None
-
-class UserProfileDetail(BaseModel):
-    id: int
-    created_at: Optional[datetime] = None
-    email: str
-    phone: Optional[str] = None
-    full_name: str
-    role: str
-    is_active: bool
-    total_applications: int = 0
-    approved_applications: int = 0
-    pending_applications: int = 0

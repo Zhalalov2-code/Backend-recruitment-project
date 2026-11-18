@@ -84,10 +84,20 @@ def migrate_chat_schema(bind=engine):
 
         # create_all handles new tables; index uniqueness for reads if table already existed without constraint
         if "application_chat_reads" in tables:
+            cols = {c["name"] for c in inspector.get_columns("application_chat_reads")}
+            _add_column_if_missing(
+                connection, "application_chat_reads", "peer_user_id", "INTEGER", cols
+            )
             connection.execute(
                 text(
                     "CREATE UNIQUE INDEX IF NOT EXISTS uq_chat_read_app_user "
                     "ON application_chat_reads (application_id, user_id)"
+                )
+            )
+            connection.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_application_chat_reads_peer_user_id "
+                    "ON application_chat_reads (peer_user_id)"
                 )
             )
 

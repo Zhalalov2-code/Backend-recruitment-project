@@ -7,6 +7,7 @@ import logging
 import smtplib
 import ssl
 from email.message import EmailMessage
+from email.utils import formataddr
 from typing import Optional
 
 from ..core.config import settings
@@ -18,12 +19,21 @@ def smtp_configured() -> bool:
     return bool(settings.SMTP_HOST and settings.SMTP_FROM)
 
 
+def _from_header(display_name: Optional[str] = None) -> str:
+    address = (settings.SMTP_FROM or "").strip()
+    name = (display_name or settings.SMTP_FROM_NAME or "").strip()
+    if name and address:
+        return formataddr((name, address))
+    return address
+
+
 def send_email(
     *,
     to: str,
     subject: str,
     text_body: str,
     html_body: Optional[str] = None,
+    from_name: Optional[str] = None,
 ) -> bool:
     if not smtp_configured():
         logger.info("SMTP not configured — skip email to %s (%s)", to, subject)
@@ -33,7 +43,7 @@ def send_email(
 
     msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = settings.SMTP_FROM or ""
+    msg["From"] = _from_header(from_name)
     msg["To"] = to
     msg.set_content(text_body)
     if html_body:

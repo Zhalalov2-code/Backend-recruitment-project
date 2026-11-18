@@ -74,6 +74,8 @@ class Settings:
     SMTP_USER: str | None = os.getenv("SMTP_USER") or None
     SMTP_PASSWORD: str | None = os.getenv("SMTP_PASSWORD") or None
     SMTP_FROM: str | None = os.getenv("SMTP_FROM") or os.getenv("SMTP_USER") or None
+    # Display name in the From header, e.g. "PORTUS" → PORTUS <info@...>
+    SMTP_FROM_NAME: str | None = os.getenv("SMTP_FROM_NAME") or "PORTUS"
     SMTP_TLS: bool = os.getenv("SMTP_TLS", "true").lower() in ("1", "true", "yes")
     SMTP_SSL: bool = os.getenv("SMTP_SSL", "false").lower() in ("1", "true", "yes")
 

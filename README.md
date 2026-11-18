@@ -15,7 +15,7 @@
    - Если у водителя разрядится телефон или пропадет интернет, введенные данные не потеряются.
 5. **Сводное досье MIGRIS**:
    - Менеджер получает аккуратный PDF со всеми 14 вопросами, готовый для быстрого внесения в государственную систему MIGRIS.
-6. **Встроенный кабинет менеджера (HR Dashboard)**:
+6. **Встроенный кабинет менеджера**:
    - Просмотр всех поступивших анкет, фильтрация по статусам, просмотр прикрепленных фото документов, скачивание сгенерированных PDF.
 
 ---
@@ -77,9 +77,31 @@ docker compose logs -f nginx-proxy-manager
 docker compose down
 ```
 
+### Чат (API)
+
+REST + WebSocket вокруг заявки (`application_id` = один тред):
+
+| Метод | Путь | Назначение |
+|--------|------|------------|
+| `GET` | `/api/v1/chat/threads` | Список чатов текущего пользователя |
+| `POST` | `/api/v1/chat/threads` | Открыть пустой чат с контактом (`user_id`, опционально `application_id`) |
+| `GET` | `/api/v1/chat/contacts` | Контакты для «нового чата» |
+| `DELETE` | `/api/v1/chat/threads/{id}` | **Жёсткое** удаление: сообщения, курсоры прочтения и файлы `chat_*` |
+| `GET/POST` | `/api/v1/chat/threads/{id}/messages` | История / отправка |
+| `POST` | `/api/v1/chat/threads/{id}/read` | Отметить прочитанным + live unread |
+
+Поведение:
+
+- В списке и шапке показывается **имя аккаунта контакта** (`User.full_name` / `peer_user_id`), а не имя из формы анкеты и не имя текущего пользователя.
+- Пустой только что открытый чат сохраняется через `application_chat_reads` (в т.ч. `peer_user_id`) и не пропадает после refresh.
+- Удаление чата убирает тред из списка у обеих сторон (не soft-delete сообщений).
+- PDF вложений/анкеты можно открыть с `?token=` JWT, если браузер не шлёт `Authorization`.
+
+WS-события: `CHAT_MESSAGE`, `CHAT_UNREAD`, `CHAT_MESSAGE_UPDATED`, `CHAT_MESSAGE_DELETED`, `CHAT_THREAD_CLEARED`.
+
 ### Email при офлайн-чате
 
-Если получатель не подключён по WebSocket, backend шлёт письмо на его email (SMTP). В `.env` задайте:
+Если получатель не подключён по WebSocket, backend шлёт письмо на его email (SMTP). В From подставляется имя отправителя сообщения (или `SMTP_FROM_NAME`). В `.env` задайте:
 
 ```bash
 FRONTEND_URL=https://portus.lt
@@ -87,12 +109,13 @@ SMTP_HOST=smtp.example.com
 SMTP_PORT=587
 SMTP_USER=...
 SMTP_PASSWORD=...
-SMTP_FROM=noreply@portus.lt
+SMTP_FROM=info@portus.lt
+SMTP_FROM_NAME=PORTUS
 SMTP_TLS=true
 # CHAT_EMAIL_THROTTLE_MINUTES=15
 ```
 
-Без `SMTP_HOST` чат работает как раньше, письма просто не отправляются. Не чаще одного письма на пару (получатель + заявка) за окно throttle.
+Без `SMTP_HOST` чат работает как раньше, письма просто не отправляются. Не чаще одного письма на пару (получатель + заявка) за окно throttle. Учётка SMTP должна иметь право Send As для адреса `SMTP_FROM`.
 
 ### Firebase Authentication
 
@@ -137,3 +160,13 @@ uvicorn app.main:app --reload --port 8000
 Перед использованием Firebase-входа заполните `FIREBASE_PROJECT_ID` и `FIREBASE_SERVICE_ACCOUNT_JSON` в `.env`.
 
 Swagger UI: [http://localhost:8000/docs](http://localhost:8000/docs). Для frontend см. README его отдельного репозитория.
+
+### Тесты
+
+```bash
+source .venv/bin/activate
+pytest tests/test_chat.py -q
+pytest tests/ -q
+```
+
+`tests/test_chat.py` покрывает ACL чата, unread/mark-read, email офлайн-получателю, CRUD сообщений, имя контакта в списке (в т.ч. когда `Application.full_name` ≠ имя аккаунта), сохранение пустого треда, `peer_user_id` и жёсткое удаление чата из БД.

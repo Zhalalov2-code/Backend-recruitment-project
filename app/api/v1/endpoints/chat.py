@@ -198,7 +198,7 @@ async def post_thread_message_upload(
 
 
 @router.post("/threads/{app_id}/read")
-def mark_thread_read(
+async def mark_thread_read(
     app_id: int,
     user: CurrentUser,
     db: Session = Depends(get_db),
@@ -208,11 +208,23 @@ def mark_thread_read(
     require_app_access(user, app)
     message_id = data.message_id if data else None
     row = chat_service.mark_read(db, app, user, message_id)
+    total = chat_service.total_unread(db, user)
+    # Live-sync badge across tabs/devices for the reader
+    await ws_manager.send_to_user_ids(
+        chat_service.ws_unread_ping(
+            user.id,
+            app_id,
+            total,
+            thread_unread=0,
+        ),
+        {user.id},
+    )
     return {
         "success": True,
         "application_id": app_id,
         "last_read_message_id": row.last_read_message_id,
-        "total_unread": chat_service.total_unread(db, user),
+        "total_unread": total,
+        "thread_unread": 0,
     }
 
 
@@ -282,7 +294,7 @@ async def clear_chat_thread(
     user: CurrentUser,
     db: Session = Depends(get_db),
 ):
-    """Clear (soft-delete) all messages in the application chat. HR/admin only."""
+    """Hard-delete the chat thread: messages, read cursors, and chat files."""
     app = _get_app_or_404(db, app_id)
     require_app_access(user, app)
     deleted_count = chat_service.clear_thread(db, app=app, user=user)

@@ -82,7 +82,7 @@ class Application(Base):
     declaration_pdf_path: Mapped[str | None] = mapped_column(String, nullable=True)
     dossier_pdf_path: Mapped[str | None] = mapped_column(String, nullable=True)
 
-    # 11. Issued residence permit (ВНЖ) from HR
+    # 11. Issued residence permit (ВНЖ) from manager
     residence_permit_pdf: Mapped[str | None] = mapped_column(Text, nullable=True)
     residence_permit_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     residence_permit_issued_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

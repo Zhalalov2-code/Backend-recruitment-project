@@ -51,6 +51,7 @@ class ChatThreadResponse(BaseModel):
     last_message_id: Optional[int] = None
     last_message_body: Optional[str] = None
     last_message_at: Optional[datetime] = None
+    last_sender_id: Optional[int] = None
     last_sender_role: Optional[str] = None
 
 

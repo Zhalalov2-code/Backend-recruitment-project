@@ -58,12 +58,34 @@ def get_optional_user(
     return db.query(User).filter(User.id == user_id, User.is_active.is_(True)).first()
 
 
+def resolve_user_from_token(db: Session, raw_token: str | None) -> User:
+    """Load active user from a raw JWT string."""
+    unauthorized = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="A valid authorization token is required",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    if not raw_token:
+        raise unauthorized
+    subject = decode_access_token(raw_token)
+    if not subject:
+        raise unauthorized
+    try:
+        user_id = int(subject["sub"])
+    except (KeyError, TypeError, ValueError):
+        raise unauthorized
+    user = db.query(User).filter(User.id == user_id, User.is_active.is_(True)).first()
+    if not user:
+        raise unauthorized
+    return user
+
+
 def require_hr_or_admin(user: User = Depends(get_current_user)) -> User:
-    """Только HR или admin."""
+    """Только менеджер или admin."""
     if user.role not in ("hr", "admin"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access is limited to HR and administrators",
+            detail="Access is limited to managers and administrators",
         )
     return user
 
@@ -73,7 +95,7 @@ def is_staff(user: User) -> bool:
 
 
 def can_access_app(user: User, app: Application) -> bool:
-    """Владелец анкеты или HR/admin."""
+    """Владелец анкеты или менеджер/admin."""
     if is_staff(user):
         return True
     return app.user_id is not None and app.user_id == user.id

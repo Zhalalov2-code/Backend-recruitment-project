@@ -34,22 +34,3 @@ def get_redis():
         logger.warning("Redis unavailable (%s); using in-process fallbacks", exc)
         _redis = None
     return _redis
-
-
-def redis_rate_limit(key: str, limit: int, window_seconds: int = 60) -> bool:
-    """
-    Return True if allowed, False if rate-limited.
-    No Redis → caller should use local fallback.
-    """
-    client = get_redis()
-    if client is None:
-        return True  # signal "use local"
-    try:
-        pipe = client.pipeline()
-        pipe.incr(key)
-        pipe.expire(key, window_seconds, nx=True)
-        count, _ = pipe.execute()
-        return int(count) <= limit
-    except Exception as exc:
-        logger.warning("Redis rate-limit failed: %s", exc)
-        return True

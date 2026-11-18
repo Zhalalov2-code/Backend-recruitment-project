@@ -37,34 +37,6 @@ logger = logging.getLogger("portus.pdf")
 # ---------------------------------------------------------------------------
 # Регистрация шрифтов с поддержкой кириллицы и литовских символов (ą, č, ę, ė, į, š, ų, ū, ž)
 # ---------------------------------------------------------------------------
-FONT_NAME = "Arial"
-FONT_NAME_BOLD = "Arial-Bold"
-FONT_NAME_ITALIC = "Arial-Italic"
-FONT_NAME_BOLDITALIC = "Arial-BoldItalic"
-
-SYSTEM_FONT_PATHS = {
-    "normal": [
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/Library/Fonts/Arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    ],
-    "bold": [
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "/Library/Fonts/Arial Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    ],
-    "italic": [
-        "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
-        "/Library/Fonts/Arial Italic.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
-    ],
-    "boldItalic": [
-        "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
-        "/Library/Fonts/Arial Bold Italic.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
-    ],
-}
-
 def setup_fonts():
     """Регистрирует шрифты TrueType для корректного отображения всех языков."""
     try:
@@ -382,7 +354,7 @@ def generate_lithuania_declaration_pdf(app_data: Any, output_path: str) -> str:
 def generate_dossier_pdf(app_data: Any, output_path: str) -> str:
     """
     Генерирует сводную анкету-досье на ВНЖ Литвы (MIGRIS)
-    со всеми 14 пунктами для рекрутера и HR-менеджера.
+    со всеми 14 пунктами для рекрутера и менеджера.
     """
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 

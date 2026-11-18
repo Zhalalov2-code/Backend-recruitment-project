@@ -30,8 +30,7 @@ generated_pdfs/*
 .DS_Store
 Thumbs.db
 
-# Test scripts
-test_submission.py
+# Docs / local helpers
 README.md
 ARCHITECTURE_GUIDE.md
 run.py

@@ -1,6 +1,6 @@
 """
 Анкеты водителей.
-Чтение и изменение — только владелец или HR/admin.
+Чтение и изменение — только владелец или менеджер/admin.
 Подача (POST) допускается и без токена.
 """
 import json
@@ -14,12 +14,16 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ....core.database import get_db
+from fastapi.security import HTTPAuthorizationCredentials
+
 from ....core.deps import (
     CurrentUser,
     OptionalUser,
     StaffUser,
+    optional_bearer,
     require_app_access,
     is_staff,
+    resolve_user_from_token,
 )
 from ....core.websocket import ws_manager
 from ....core.config import settings
@@ -33,10 +37,8 @@ from ....schemas.application import (
     ApplicationUpdate,
     IssuePermitRequest,
 )
-from ....schemas.message import MessageCreate, MessagePage, MessageResponse
 from ....services.pdf_service import generate_lithuania_declaration_pdf, generate_dossier_pdf
 from ....services.storage_service import save_application_media, save_residence_permit_pdf
-from ....services import chat_service
 from ....services.application_service import (
     ALLOWED_STATUSES,
     DEFAULT_PERMIT_MESSAGE,
@@ -266,48 +268,6 @@ def get_application_details(
     return app
 
 
-@router.get("/{app_id}/messages", response_model=MessagePage)
-def list_application_messages(
-    app_id: int,
-    user: CurrentUser,
-    db: Session = Depends(get_db),
-    before_id: int | None = None,
-    limit: int = 50,
-):
-    """Legacy alias — prefer GET /api/v1/chat/threads/{id}/messages."""
-    app = _get_app_or_404(db, app_id)
-    require_app_access(user, app)
-    return chat_service.list_messages_page(db, app_id, before_id=before_id, limit=limit)
-
-
-@router.post("/{app_id}/messages", response_model=MessageResponse)
-async def create_application_message(
-    app_id: int,
-    data: MessageCreate,
-    user: CurrentUser,
-    db: Session = Depends(get_db),
-):
-    """Legacy alias — prefer POST /api/v1/chat/threads/{id}/messages."""
-    app = _get_app_or_404(db, app_id)
-    require_app_access(user, app)
-    msg, app = chat_service.create_message(
-        db,
-        app=app,
-        user=user,
-        body=data.body,
-        file_base64=data.file_base64,
-        file_name=data.file_name,
-        issue_permit=data.issue_permit,
-    )
-    payload = chat_service.ws_chat_message(msg, user.full_name, user.role, app.user_id)
-    await ws_manager.notify_application_parties(payload, app_user_id=app.user_id)
-    if msg.is_permit:
-        await ws_manager.notify_application_parties(
-            ws_status_updated(app), app_user_id=app.user_id
-        )
-    return chat_service.message_to_response(msg, user)
-
-
 @router.patch("/{app_id}/status")
 async def update_status(
     app_id: int,
@@ -334,7 +294,7 @@ async def issue_residence_permit(
     staff: StaffUser,
     db: Session = Depends(get_db),
 ):
-    """HR/admin attaches issued residence-permit PDF + message for the driver."""
+    """Manager/admin attaches issued residence-permit PDF + message for the driver."""
     app = _get_app_or_404(db, app_id)
 
     if app.status == "CANCELLED":
@@ -422,7 +382,7 @@ async def cancel_or_delete_application(
         if not is_staff(user):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Permanent delete is available only to HR/admin",
+                detail="Permanent delete is available only to manager/admin",
             )
         owner_id = app.user_id
         deleted_id = hard_delete_application(db, app)
@@ -513,13 +473,25 @@ def _pdf_response(
     )
 
 
+def _user_for_pdf_download(
+    db: Session,
+    credentials: HTTPAuthorizationCredentials | None,
+    token: str | None,
+) -> User:
+    """Bearer header or ?token= (needed for <a href> / new-tab PDF links)."""
+    raw = credentials.credentials if credentials is not None else token
+    return resolve_user_from_token(db, raw)
+
+
 @router.get("/{app_id}/declaration-pdf")
 def download_declaration_pdf(
     app_id: int,
-    user: CurrentUser,
     download: bool = False,
+    token: str | None = Query(None, description="JWT for browser href/window.open"),
+    credentials: HTTPAuthorizationCredentials | None = Depends(optional_bearer),
     db: Session = Depends(get_db),
 ):
+    user = _user_for_pdf_download(db, credentials, token)
     app = _get_app_or_404(db, app_id)
     require_app_access(user, app)
     return _pdf_response(db, app, "declaration", download)
@@ -528,10 +500,12 @@ def download_declaration_pdf(
 @router.get("/{app_id}/dossier-pdf")
 def download_dossier_pdf(
     app_id: int,
-    user: CurrentUser,
     download: bool = False,
+    token: str | None = Query(None, description="JWT for browser href/window.open"),
+    credentials: HTTPAuthorizationCredentials | None = Depends(optional_bearer),
     db: Session = Depends(get_db),
 ):
+    user = _user_for_pdf_download(db, credentials, token)
     app = _get_app_or_404(db, app_id)
     require_app_access(user, app)
     return _pdf_response(db, app, "dossier", download)

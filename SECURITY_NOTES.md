@@ -3,9 +3,9 @@
 Кратко, что уже закрыто и как пользоваться.
 
 ## Auth на анкетах
-- `GET /applications` — только HR/admin
-- `GET /applications/{id}`, PDF, update/cancel/restore — владелец или HR/admin
-- `PATCH .../status` — только HR/admin
+- `GET /applications` — только manager/admin
+- `GET /applications/{id}`, PDF, update/cancel/restore — владелец или manager/admin
+- `PATCH .../status` — только manager/admin
 - `POST /applications` — можно без токена (подача анкеты)
 
 Роль берётся из **БД**, не только из JWT.

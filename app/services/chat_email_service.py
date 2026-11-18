@@ -71,7 +71,7 @@ def _resolve_offline_recipients(
     recipients: List[User] = []
 
     if is_staff(sender):
-        # HR/admin wrote → notify driver (application owner)
+        # Manager/admin wrote → notify driver (application owner)
         if app.user_id and app.user_id != sender.id:
             owner = (
                 db.query(User)
@@ -81,7 +81,7 @@ def _resolve_offline_recipients(
             if owner and not ws_manager.is_user_online(owner.id):
                 recipients.append(owner)
     else:
-        # Driver wrote → notify offline HR/admin staff
+        # Driver wrote → notify offline manager/admin staff
         staff_users = (
             db.query(User)
             .filter(User.role.in_(("hr", "admin")), User.is_active.is_(True))
@@ -113,7 +113,9 @@ def notify_offline_recipients_by_email(
 
     preview = _preview(msg)
     chat_url = f"{settings.FRONTEND_URL}/"
-    sender_name = sender.full_name or sender.email
+    sender_name = (sender.full_name or "").strip() or sender.email
+    # Inbox "From" shows the real person (manager/driver), mailbox stays SMTP_FROM
+    from_display = sender_name
     app_label = app.full_name or f"#{app.id}"
 
     sent = 0
@@ -124,27 +126,27 @@ def notify_offline_recipients_by_email(
             )
             continue
 
-        subject = f"PORTUS: new chat message — {app_label}"
+        subject = f"{sender_name}: новое сообщение — {app_label}"
         text_body = (
-            f"Hello {user.full_name},\n\n"
-            f"You have a new message from {sender_name} "
-            f"regarding application #{app.id} ({app_label}).\n\n"
-            f"Message:\n{preview}\n\n"
-            f"Open the portal: {chat_url}\n\n"
-            f"— PORTUS\n"
+            f"Здравствуйте, {user.full_name}!\n\n"
+            f"Вам написал(а) {sender_name} "
+            f"по заявке #{app.id} ({app_label}).\n\n"
+            f"Сообщение:\n{preview}\n\n"
+            f"Открыть чат: {chat_url}\n\n"
+            f"— {sender_name} · PORTUS\n"
         )
         safe_preview = html.escape(preview).replace("\n", "<br/>")
         html_body = f"""\
 <html><body style="font-family:sans-serif;line-height:1.5;color:#0f172a">
-  <p>Hello <strong>{html.escape(user.full_name)}</strong>,</p>
-  <p>You have a new message from <strong>{html.escape(sender_name)}</strong>
-     regarding application <strong>#{app.id}</strong>
+  <p>Здравствуйте, <strong>{html.escape(user.full_name or '')}</strong>!</p>
+  <p>Вам написал(а) <strong>{html.escape(sender_name)}</strong>
+     по заявке <strong>#{app.id}</strong>
      ({html.escape(app_label)}).</p>
   <blockquote style="margin:16px 0;padding:12px 16px;background:#f8fafc;border-left:4px solid #1e3a8a">
     {safe_preview}
   </blockquote>
-  <p><a href="{html.escape(chat_url)}" style="color:#1e3a8a">Open PORTUS chat</a></p>
-  <p style="color:#64748b;font-size:12px">— PORTUS</p>
+  <p><a href="{html.escape(chat_url)}" style="color:#1e3a8a">Открыть чат PORTUS</a></p>
+  <p style="color:#64748b;font-size:12px">— {html.escape(sender_name)} · PORTUS</p>
 </body></html>
 """
         if send_email(
@@ -152,6 +154,7 @@ def notify_offline_recipients_by_email(
             subject=subject,
             text_body=text_body,
             html_body=html_body,
+            from_name=from_display,
         ):
             sent += 1
 
