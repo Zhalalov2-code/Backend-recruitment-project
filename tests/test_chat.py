@@ -197,6 +197,81 @@ def test_offline_recipient_gets_email_notification(client: TestClient, db: Sessi
     assert "Please check documents" in sent[0]["text_body"]
 
 
+def test_driver_message_emails_only_one_unassigned_staff(
+    client: TestClient, db: Session, monkeypatch
+):
+    from app.services import chat_email_service
+
+    driver = _make_user(db, email="driver-mail2@test.com")
+    hr1 = _make_user(db, email="hr1-mail@test.com", role="hr")
+    _make_user(db, email="hr2-mail@test.com", role="hr")
+    _make_user(db, email="admin-mail@test.com", role="admin")
+    app_row = _make_app(db, driver)
+
+    sent: list[dict] = []
+    monkeypatch.setattr(chat_email_service, "smtp_configured", lambda: True)
+    monkeypatch.setattr(
+        chat_email_service.ws_manager, "is_user_online", lambda _uid: False
+    )
+    monkeypatch.setattr(
+        chat_email_service,
+        "send_email",
+        lambda **kwargs: sent.append(kwargs) or True,
+    )
+    monkeypatch.setattr(chat_email_service, "_throttle_allows", lambda *_a, **_k: True)
+
+    res = client.post(
+        f"/api/v1/chat/threads/{app_row.id}/messages",
+        headers={"Authorization": f"Bearer {_token(driver)}"},
+        json={"body": "Need help"},
+    )
+    assert res.status_code == 200
+    assert len(sent) == 1
+    assert sent[0]["to"] == hr1.email
+
+
+def test_driver_message_emails_assigned_peer_only(
+    client: TestClient, db: Session, monkeypatch
+):
+    from app.models.message import ApplicationChatRead
+    from app.services import chat_email_service
+
+    driver = _make_user(db, email="driver-peer-mail@test.com")
+    peer = _make_user(db, email="hr-peer-mail@test.com", role="hr")
+    _make_user(db, email="hr-other-mail@test.com", role="hr")
+    app_row = _make_app(db, driver)
+    db.add(
+        ApplicationChatRead(
+            application_id=app_row.id,
+            user_id=driver.id,
+            peer_user_id=peer.id,
+            last_read_message_id=None,
+        )
+    )
+    db.commit()
+
+    sent: list[dict] = []
+    monkeypatch.setattr(chat_email_service, "smtp_configured", lambda: True)
+    monkeypatch.setattr(
+        chat_email_service.ws_manager, "is_user_online", lambda _uid: False
+    )
+    monkeypatch.setattr(
+        chat_email_service,
+        "send_email",
+        lambda **kwargs: sent.append(kwargs) or True,
+    )
+    monkeypatch.setattr(chat_email_service, "_throttle_allows", lambda *_a, **_k: True)
+
+    res = client.post(
+        f"/api/v1/chat/threads/{app_row.id}/messages",
+        headers={"Authorization": f"Bearer {_token(driver)}"},
+        json={"body": "Only peer"},
+    )
+    assert res.status_code == 200
+    assert len(sent) == 1
+    assert sent[0]["to"] == peer.email
+
+
 def test_message_crud_update_and_delete(client: TestClient, db: Session):
     driver = _make_user(db, email="driver3@test.com")
     app_row = _make_app(db, driver)
@@ -270,25 +345,38 @@ def test_staff_open_thread_shows_contact_user_name_not_form_name(
     assert mine[0]["full_name"] == "Driver Account"
 
 
-def test_driver_open_thread_shows_manager_name_not_own(
-    client: TestClient, db: Session
-):
+def test_driver_cannot_open_or_list_contacts(client: TestClient, db: Session):
     driver = _make_user(db, email="driver.open@test.com")
-    driver.full_name = "I Am Driver"
-    db.commit()
     hr = _make_user(db, email="hr.open@test.com", role="hr")
-    hr.full_name = "I Am Manager"
-    db.commit()
-    app_row = _make_app(db, driver)
+    _make_app(db, driver)
 
     opened = client.post(
         "/api/v1/chat/threads",
         headers={"Authorization": f"Bearer {_token(driver)}"},
-        json={"user_id": hr.id, "application_id": app_row.id},
+        json={"user_id": hr.id},
     )
-    assert opened.status_code == 200, opened.text
-    assert opened.json()["full_name"] == "I Am Manager"
-    assert opened.json()["full_name"] != driver.full_name
+    assert opened.status_code == 403
+
+    contacts = client.get(
+        "/api/v1/chat/contacts",
+        headers={"Authorization": f"Bearer {_token(driver)}"},
+    )
+    assert contacts.status_code == 403
+
+
+def test_driver_auto_support_thread_and_first_responder_name(
+    client: TestClient, db: Session
+):
+    driver = _make_user(db, email="driver.support@test.com")
+    driver.full_name = "I Am Driver"
+    db.commit()
+    hr = _make_user(db, email="hr.support@test.com", role="hr")
+    hr.full_name = "First Responder"
+    db.commit()
+    other = _make_user(db, email="hr.other@test.com", role="hr")
+    other.full_name = "Second Manager"
+    db.commit()
+    app_row = _make_app(db, driver)
 
     threads = client.get(
         "/api/v1/chat/threads",
@@ -296,8 +384,39 @@ def test_driver_open_thread_shows_manager_name_not_own(
     )
     assert threads.status_code == 200
     mine = [t for t in threads.json() if t["application_id"] == app_row.id]
-    assert mine
-    assert mine[0]["full_name"] == "I Am Manager"
+    assert mine, "driver always has a support thread"
+    assert mine[0]["full_name"] is None
+
+    # Driver writes first — still unassigned
+    send_driver = client.post(
+        f"/api/v1/chat/threads/{app_row.id}/messages",
+        headers={"Authorization": f"Bearer {_token(driver)}"},
+        json={"body": "need help"},
+    )
+    assert send_driver.status_code == 200
+
+    # First manager reply binds peer; later manager does not replace it
+    send_hr = client.post(
+        f"/api/v1/chat/threads/{app_row.id}/messages",
+        headers={"Authorization": f"Bearer {_token(hr)}"},
+        json={"body": "hello, I can help"},
+    )
+    assert send_hr.status_code == 200
+    send_other = client.post(
+        f"/api/v1/chat/threads/{app_row.id}/messages",
+        headers={"Authorization": f"Bearer {_token(other)}"},
+        json={"body": "also here"},
+    )
+    assert send_other.status_code == 200
+
+    threads2 = client.get(
+        "/api/v1/chat/threads",
+        headers={"Authorization": f"Bearer {_token(driver)}"},
+    )
+    assert threads2.status_code == 200
+    mine2 = [t for t in threads2.json() if t["application_id"] == app_row.id]
+    assert mine2
+    assert mine2[0]["full_name"] == "First Responder"
 
 
 def test_empty_opened_thread_survives_refresh(client: TestClient, db: Session):
@@ -381,7 +500,12 @@ def test_delete_thread_hard_removes_messages_and_cursors(
         headers={"Authorization": f"Bearer {_token(driver)}"},
     )
     assert threads_driver.status_code == 200
-    assert all(t["application_id"] != app_row.id for t in threads_driver.json())
+    # Support thread remains for the driver, but without messages
+    driver_threads = [
+        t for t in threads_driver.json() if t["application_id"] == app_row.id
+    ]
+    assert driver_threads
+    assert driver_threads[0]["last_message_body"] is None
 
 
 def test_driver_thread_title_from_last_other_sender_without_peer(
@@ -430,20 +554,61 @@ def test_driver_thread_title_from_last_other_sender_without_peer(
     assert mine[0]["full_name"] == "Manager From Messages"
 
 
-def test_open_thread_persists_peer_user_id(client: TestClient, db: Session):
+def test_peer_last_read_message_id_on_message_page(client: TestClient, db: Session):
+    driver = _make_user(db, email="driver.ticks@test.com")
+    hr = _make_user(db, email="hr.ticks@test.com", role="hr")
+    app_row = _make_app(db, driver)
+
+    send = client.post(
+        f"/api/v1/chat/threads/{app_row.id}/messages",
+        headers={"Authorization": f"Bearer {_token(driver)}"},
+        json={"body": "hello ticks"},
+    )
+    assert send.status_code == 200
+    msg_id = send.json()["id"]
+
+    before = client.get(
+        f"/api/v1/chat/threads/{app_row.id}/messages",
+        headers={"Authorization": f"Bearer {_token(driver)}"},
+    )
+    assert before.status_code == 200
+    assert before.json()["peer_last_read_message_id"] in (0, None)
+
+    read = client.post(
+        f"/api/v1/chat/threads/{app_row.id}/read",
+        headers={"Authorization": f"Bearer {_token(hr)}"},
+        json={"message_id": msg_id},
+    )
+    assert read.status_code == 200
+
+    after = client.get(
+        f"/api/v1/chat/threads/{app_row.id}/messages",
+        headers={"Authorization": f"Bearer {_token(driver)}"},
+    )
+    assert after.status_code == 200
+    assert after.json()["peer_last_read_message_id"] >= msg_id
+
+
+def test_first_manager_reply_persists_peer_user_id(client: TestClient, db: Session):
     from app.models.message import ApplicationChatRead
 
     driver = _make_user(db, email="driver.peerid@test.com")
     hr = _make_user(db, email="hr.peerid@test.com", role="hr")
     app_row = _make_app(db, driver)
 
-    res = client.post(
+    # Opening support list creates driver cursor without peer
+    client.get(
         "/api/v1/chat/threads",
         headers={"Authorization": f"Bearer {_token(driver)}"},
-        json={"user_id": hr.id},
     )
-    assert res.status_code == 200
+    send = client.post(
+        f"/api/v1/chat/threads/{app_row.id}/messages",
+        headers={"Authorization": f"Bearer {_token(hr)}"},
+        json={"body": "assigned"},
+    )
+    assert send.status_code == 200
 
+    db.expire_all()
     row = (
         db.query(ApplicationChatRead)
         .filter(
@@ -454,3 +619,119 @@ def test_open_thread_persists_peer_user_id(client: TestClient, db: Session):
     )
     assert row is not None
     assert row.peer_user_id == hr.id
+
+
+def test_ws_chat_typing_payload_and_fanout_dedupe():
+    from app.services import chat_service
+
+    chat_service.reset_typing_state_for_tests()
+    payload = chat_service.ws_chat_typing(
+        application_id=7,
+        user_id=3,
+        is_typing=True,
+        app_user_id=3,
+    )
+    assert payload["type"] == "CHAT_TYPING"
+    assert payload["data"]["application_id"] == 7
+    assert payload["data"]["user_id"] == 3
+    assert payload["data"]["is_typing"] is True
+
+    assert chat_service.should_fanout_typing(3, 7, True) is True
+    assert chat_service.should_fanout_typing(3, 7, True) is False  # within heartbeat
+    assert chat_service.should_fanout_typing(3, 7, False) is True
+    assert chat_service.should_fanout_typing(3, 7, False) is False  # redundant stop
+    assert chat_service.should_fanout_typing(3, 7, True) is True
+
+
+def test_typing_user_rate_limit_blocks_flood():
+    from app.services import chat_service
+
+    chat_service.reset_typing_state_for_tests()
+    uid = 99
+    for _ in range(chat_service.TYPING_USER_RATE_PER_MINUTE):
+        assert chat_service.allow_typing_request(uid) is True
+    assert chat_service.allow_typing_request(uid) is False
+
+
+def test_typing_handler_denies_stranger_and_allows_peer(
+    client: TestClient, db: Session, monkeypatch
+):
+    import asyncio
+
+    from app.main import _handle_ws_chat_typing
+    from app.services import chat_service
+
+    chat_service.reset_typing_state_for_tests()
+    owner = _make_user(db, email="typing.owner@test.com")
+    stranger = _make_user(db, email="typing.stranger@test.com")
+    hr = _make_user(db, email="typing.hr@test.com", role="hr")
+    app_row = _make_app(db, owner)
+
+    sent: list[dict] = []
+
+    async def _capture(message, *, app_user_id=None, extra_user_ids=None):
+        sent.append(message)
+
+    monkeypatch.setattr(
+        "app.main.ws_manager.notify_application_parties",
+        _capture,
+    )
+
+    payload = {
+        "type": "CHAT_TYPING",
+        "data": {"application_id": app_row.id, "is_typing": True},
+    }
+    asyncio.run(_handle_ws_chat_typing(stranger.id, payload))
+    assert sent == []
+
+    asyncio.run(_handle_ws_chat_typing(hr.id, payload))
+    assert len(sent) == 1
+    assert sent[0]["type"] == "CHAT_TYPING"
+    assert sent[0]["data"]["user_id"] == hr.id
+    assert sent[0]["data"]["is_typing"] is True
+
+
+def test_ws_typing_roundtrip(client: TestClient, db: Session):
+    from app.services import chat_service
+
+    chat_service.reset_typing_state_for_tests()
+    driver = _make_user(db, email="typing.ws.driver@test.com")
+    hr = _make_user(db, email="typing.ws.hr@test.com", role="hr")
+    app_row = _make_app(db, driver)
+
+    with client.websocket_connect(f"/api/v1/ws?token={_token(hr)}") as hr_ws:
+        with client.websocket_connect(f"/api/v1/ws?token={_token(driver)}") as driver_ws:
+            driver_ws.send_json(
+                {
+                    "type": "CHAT_TYPING",
+                    "data": {"application_id": app_row.id, "is_typing": True},
+                }
+            )
+            event = hr_ws.receive_json()
+            assert event["type"] == "CHAT_TYPING"
+            assert event["data"]["application_id"] == app_row.id
+            assert event["data"]["user_id"] == driver.id
+            assert event["data"]["is_typing"] is True
+
+
+def test_ws_typing_clears_on_disconnect(client: TestClient, db: Session):
+    from app.services import chat_service
+
+    chat_service.reset_typing_state_for_tests()
+    driver = _make_user(db, email="typing.dc.driver@test.com")
+    hr = _make_user(db, email="typing.dc.hr@test.com", role="hr")
+    app_row = _make_app(db, driver)
+
+    with client.websocket_connect(f"/api/v1/ws?token={_token(hr)}") as hr_ws:
+        with client.websocket_connect(f"/api/v1/ws?token={_token(driver)}") as driver_ws:
+            driver_ws.send_json(
+                {
+                    "type": "CHAT_TYPING",
+                    "data": {"application_id": app_row.id, "is_typing": True},
+                }
+            )
+            assert hr_ws.receive_json()["data"]["is_typing"] is True
+        stop = hr_ws.receive_json()
+        assert stop["type"] == "CHAT_TYPING"
+        assert stop["data"]["user_id"] == driver.id
+        assert stop["data"]["is_typing"] is False

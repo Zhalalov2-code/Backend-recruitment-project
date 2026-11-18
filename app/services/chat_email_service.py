@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import html
 import logging
-from typing import List
+import time
+from typing import Dict, List
 
 from sqlalchemy.orm import Session
 
@@ -14,38 +15,42 @@ from ..core.deps import is_staff
 from ..core.redis_client import get_redis
 from ..core.websocket import ws_manager
 from ..models.application import Application
-from ..models.message import ApplicationMessage
+from ..models.message import ApplicationChatRead, ApplicationMessage
 from ..models.user import User
 from .email_service import send_email, smtp_configured
 
 logger = logging.getLogger("portus.chat_email")
 
+# In-process throttle fallback: key -> last_sent_monotonic
+_THROTTLE_MEM: Dict[str, float] = {}
+# Cap unassigned-thread fanout (driver wrote, no peer yet)
+_UNASSIGNED_STAFF_EMAIL_LIMIT = 1
+
 
 def _throttle_allows(recipient_id: int, application_id: int) -> bool:
     """Return True if we should send (not throttled). Marks throttle key when allowed."""
     minutes = max(1, settings.CHAT_EMAIL_THROTTLE_MINUTES)
+    window = minutes * 60
     key = f"portus:chat_mail:{recipient_id}:{application_id}"
     redis = get_redis()
     if redis is not None:
         try:
             # SET NX + EX — first sender wins the window
-            ok = redis.set(key, "1", nx=True, ex=minutes * 60)
+            ok = redis.set(key, "1", nx=True, ex=window)
             return bool(ok)
         except Exception as exc:
             logger.warning("Throttle Redis failed: %s", exc)
 
-    # In-process fallback (per worker)
-    import time
+    now = time.monotonic()
+    # Drop expired entries so long-lived workers do not grow forever
+    stale = [k for k, ts in _THROTTLE_MEM.items() if now - ts >= window]
+    for k in stale:
+        _THROTTLE_MEM.pop(k, None)
 
-    now = time.time()
-    bucket = getattr(_throttle_allows, "_mem", None)
-    if bucket is None:
-        bucket = {}
-        setattr(_throttle_allows, "_mem", bucket)
-    prev = bucket.get(key, 0)
-    if now - prev < minutes * 60:
+    prev = _THROTTLE_MEM.get(key)
+    if prev is not None and now - prev < window:
         return False
-    bucket[key] = now
+    _THROTTLE_MEM[key] = now
     return True
 
 
@@ -60,6 +65,21 @@ def _preview(msg: ApplicationMessage) -> str:
     if msg.is_permit:
         return "Residence permit issued"
     return "New message"
+
+
+def _driver_peer_user_id(db: Session, app: Application, driver_id: int) -> int | None:
+    """Bound manager for this support thread, if any."""
+    row = (
+        db.query(ApplicationChatRead)
+        .filter(
+            ApplicationChatRead.application_id == app.id,
+            ApplicationChatRead.user_id == driver_id,
+        )
+        .first()
+    )
+    if row and row.peer_user_id:
+        return int(row.peer_user_id)
+    return None
 
 
 def _resolve_offline_recipients(
@@ -81,17 +101,36 @@ def _resolve_offline_recipients(
             if owner and not ws_manager.is_user_online(owner.id):
                 recipients.append(owner)
     else:
-        # Driver wrote → notify offline manager/admin staff
+        # Driver wrote → prefer assigned peer manager only
+        peer_id = _driver_peer_user_id(db, app, sender.id)
+        if peer_id:
+            peer = (
+                db.query(User)
+                .filter(User.id == peer_id, User.is_active.is_(True))
+                .first()
+            )
+            if peer and peer.id != sender.id and not ws_manager.is_user_online(peer.id):
+                recipients.append(peer)
+            return recipients
+
+        # Unassigned thread: notify at most one offline staff (hr first, then admin)
         staff_users = (
             db.query(User)
             .filter(User.role.in_(("hr", "admin")), User.is_active.is_(True))
+            .order_by(User.id.asc())
             .all()
         )
-        for staff in staff_users:
+        staff_ordered = [u for u in staff_users if u.role == "hr"] + [
+            u for u in staff_users if u.role == "admin"
+        ]
+        for staff in staff_ordered:
             if staff.id == sender.id:
                 continue
-            if not ws_manager.is_user_online(staff.id):
-                recipients.append(staff)
+            if ws_manager.is_user_online(staff.id):
+                continue
+            recipients.append(staff)
+            if len(recipients) >= _UNASSIGNED_STAFF_EMAIL_LIMIT:
+                break
 
     return recipients
 
@@ -159,3 +198,29 @@ def notify_offline_recipients_by_email(
             sent += 1
 
     return sent
+
+
+def run_offline_chat_email_job(msg_id: int, app_id: int, sender_id: int) -> None:
+    """
+    Background-safe entry: opens its own DB session so SMTP never touches the
+    request session / event loop thread.
+    """
+    from ..core.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        msg = db.query(ApplicationMessage).filter(ApplicationMessage.id == msg_id).first()
+        app = db.query(Application).filter(Application.id == app_id).first()
+        sender = db.query(User).filter(User.id == sender_id).first()
+        if not msg or not app or not sender:
+            return
+        notify_offline_recipients_by_email(db, msg=msg, app=app, sender=sender)
+    except Exception:
+        logger.exception(
+            "Offline chat email job failed msg=%s app=%s sender=%s",
+            msg_id,
+            app_id,
+            sender_id,
+        )
+    finally:
+        db.close()

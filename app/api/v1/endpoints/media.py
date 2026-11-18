@@ -87,7 +87,10 @@ def get_protected_media(
     suffix = relative[len("/uploads/") :]
     abs_path = os.path.normpath(os.path.join(settings.UPLOADS_DIR, suffix))
     uploads_root = os.path.normpath(settings.UPLOADS_DIR)
-    if not abs_path.startswith(uploads_root) or not os.path.isfile(abs_path):
+    if not (
+        abs_path == uploads_root
+        or abs_path.startswith(uploads_root + os.sep)
+    ) or not os.path.isfile(abs_path):
         raise HTTPException(status_code=404, detail="File not found")
 
     return FileResponse(abs_path)

@@ -1,7 +1,7 @@
-import os
+import logging
 import secrets
 from datetime import timedelta
-from typing import Any
+from typing import Any, List
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import func
@@ -24,14 +24,70 @@ from ....schemas.user import (
 )
 from ....models.user import User
 from ....models.application import Application
+from ....models.message import ApplicationChatRead, ApplicationMessage
 from ....core.security import (
     create_access_token,
     get_current_subject,
     hash_password,
 )
 from ....core.deps import CurrentUser
+from ....services.application_service import hard_delete_application
+
+logger = logging.getLogger("portus.auth")
 
 router = APIRouter()
+
+
+async def _purge_user_account(db: Session, user: User, apps: List[Application]) -> None:
+    """
+    Hard-delete applications (messages, read cursors, uploads/PDFs), then the user row.
+    Caller should delete Firebase only AFTER this commits successfully.
+    """
+    for app in list(apps):
+        await ws_manager.broadcast(
+            {
+                "type": "APPLICATION_DELETED",
+                "data": {
+                    "id": app.id,
+                    "user_id": user.id,
+                },
+            }
+        )
+        hard_delete_application(db, app)
+
+    # Messages sent on other users' threads + own read cursors (belt-and-suspenders
+    # if DB FK CASCADE not yet migrated)
+    db.query(ApplicationMessage).filter(
+        ApplicationMessage.sender_id == user.id
+    ).delete(synchronize_session=False)
+    db.query(ApplicationChatRead).filter(
+        ApplicationChatRead.user_id == user.id
+    ).delete(synchronize_session=False)
+    db.query(ApplicationChatRead).filter(
+        ApplicationChatRead.peer_user_id == user.id
+    ).update({ApplicationChatRead.peer_user_id: None}, synchronize_session=False)
+
+    db.delete(user)
+    db.commit()
+
+
+def _delete_firebase_after_db(firebase_uid: str | None) -> None:
+    if not firebase_uid:
+        return
+    try:
+        delete_firebase_user(firebase_uid)
+    except (FirebaseConfigurationError, FirebaseAuthUnavailable) as exc:
+        logger.warning(
+            "Firebase user delete after DB purge failed uid=%s: %s",
+            firebase_uid,
+            exc,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Firebase user delete after DB purge failed uid=%s: %s",
+            firebase_uid,
+            exc,
+        )
 
 @router.post("/register", status_code=status.HTTP_410_GONE)
 def register():
@@ -309,52 +365,14 @@ async def delete_profile(
             detail="Account is not linked to Firebase Authentication",
         )
 
-    try:
-        delete_firebase_user(user.firebase_uid)
-    except FirebaseConfigurationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
-        ) from exc
-    except FirebaseAuthUnavailable as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
-        ) from exc
-
-    # Находим все заявки пользователя
+    firebase_uid = user.firebase_uid
     apps = db.query(Application).filter(
         (Application.user_id == user.id) | (func.lower(Application.email) == user.email.lower())
     ).all()
 
-    # Удаляем сгенерированные файлы PDF и файлы дипломов
-    for app in apps:
-        if os.path.exists(settings.PDFS_DIR):
-            for f in os.listdir(settings.PDFS_DIR):
-                if f.startswith(f"Declaration_48_countries_app_{app.id}_") or f.startswith(f"Dossier_MIGRIS_app_{app.id}_"):
-                    try:
-                        os.remove(os.path.join(settings.PDFS_DIR, f))
-                    except OSError:
-                        pass
-
-        if app.diploma_file_path and os.path.exists(app.diploma_file_path):
-            try:
-                os.remove(app.diploma_file_path)
-            except OSError:
-                pass
-
-        # Оповещаем WebSocket об удалении заявки
-        await ws_manager.broadcast({
-            "type": "APPLICATION_DELETED",
-            "data": {
-                "id": app.id,
-                "user_id": user.id,
-            }
-        })
-        db.delete(app)
-
-    db.delete(user)
-    db.commit()
+    await _purge_user_account(db, user, apps)
+    # Firebase only after successful DB commit (log failures; do not roll back GDPR wipe)
+    _delete_firebase_after_db(firebase_uid)
 
     return {
         "success": True,
@@ -427,27 +445,10 @@ async def admin_delete_user(
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
-    # Удаляем заявки и файлы пользователя
+    firebase_uid = user.firebase_uid
     apps = db.query(Application).filter(Application.user_id == user.id).all()
-    for app in apps:
-        if os.path.exists(settings.PDFS_DIR):
-            for f in os.listdir(settings.PDFS_DIR):
-                if f.startswith(f"Declaration_48_countries_app_{app.id}_") or f.startswith(f"Dossier_MIGRIS_app_{app.id}_"):
-                    try:
-                        os.remove(os.path.join(settings.PDFS_DIR, f))
-                    except OSError:
-                        pass
 
-        await ws_manager.broadcast({
-            "type": "APPLICATION_DELETED",
-            "data": {
-                "id": app.id,
-                "user_id": user.id,
-            }
-        })
-        db.delete(app)
-
-    db.delete(user)
-    db.commit()
+    await _purge_user_account(db, user, apps)
+    _delete_firebase_after_db(firebase_uid)
 
     return {"success": True, "message": f"Пользователь #{target_id} и его данные успешно удалены"}

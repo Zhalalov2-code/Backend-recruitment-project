@@ -19,6 +19,7 @@ from .core.database import (
 from .core.websocket import ws_manager
 from .core.security import decode_access_token
 from .models import Base, User, ApplicationMessage, ApplicationChatRead  # noqa: F401
+from .models.application import Application
 from .api.v1.router import api_router
 from .services.application_service import purge_expired_cancelled
 
@@ -64,12 +65,7 @@ async def lifespan(_app: FastAPI):
             await task
         except asyncio.CancelledError:
             pass
-        if ws_manager._redis_task and not ws_manager._redis_task.done():
-            ws_manager._redis_task.cancel()
-            try:
-                await ws_manager._redis_task
-            except (asyncio.CancelledError, Exception):
-                pass
+        await ws_manager.close()
 
 
 app = FastAPI(
@@ -121,6 +117,77 @@ def _user_from_ws_token(token: str) -> User | None:
         db.close()
 
 
+async def _handle_ws_chat_typing(user_id: int, payload: dict) -> None:
+    """Rate-limit → ACL → dedupe → fan out ephemeral CHAT_TYPING."""
+    from .core.deps import can_access_app
+    from .services import chat_service
+
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    try:
+        application_id = int(data.get("application_id"))
+    except (TypeError, ValueError):
+        return
+    is_typing = bool(data.get("is_typing", True))
+
+    # Before DB: stop floods / rotating application_id probes
+    if not chat_service.allow_typing_request(user_id):
+        return
+
+    db = SessionLocal()
+    try:
+        app = db.query(Application).filter(Application.id == application_id).first()
+        user = db.query(User).filter(User.id == user_id, User.is_active.is_(True)).first()
+        if not app or not user or not can_access_app(user, app):
+            return
+        if not chat_service.should_fanout_typing(user_id, application_id, is_typing):
+            return
+        event = chat_service.ws_chat_typing(
+            application_id=application_id,
+            user_id=user_id,
+            is_typing=is_typing,
+            app_user_id=app.user_id,
+        )
+        await ws_manager.notify_application_parties(
+            event,
+            app_user_id=app.user_id,
+        )
+    finally:
+        db.close()
+
+
+async def _clear_ws_typing_on_disconnect(user_id: int) -> None:
+    """Tell peers the user stopped typing when their socket drops."""
+    from .services import chat_service
+
+    app_ids = chat_service.pop_active_typing_apps(user_id)
+    if not app_ids:
+        return
+    db = SessionLocal()
+    try:
+        apps = (
+            db.query(Application)
+            .filter(Application.id.in_(app_ids))
+            .all()
+        )
+        by_id = {a.id: a for a in apps}
+        for app_id in app_ids:
+            app = by_id.get(app_id)
+            if not app:
+                continue
+            event = chat_service.ws_chat_typing(
+                application_id=app_id,
+                user_id=user_id,
+                is_typing=False,
+                app_user_id=app.user_id,
+            )
+            await ws_manager.notify_application_parties(
+                event,
+                app_user_id=app.user_id,
+            )
+    finally:
+        db.close()
+
+
 @app.websocket("/ws")
 @app.websocket(f"{settings.API_V1_STR}/ws")
 async def websocket_endpoint(
@@ -133,14 +200,31 @@ async def websocket_endpoint(
         await websocket.close(code=4401)
         return
 
-    await ws_manager.connect(websocket, user.id, user.role)
+    user_id = int(user.id)
+    user_role = user.role
+    await ws_manager.connect(websocket, user_id, user_role)
     try:
         while True:
             data = await websocket.receive_text()
             if data == "ping":
-                ws_manager.refresh_presence(user.id)
+                ws_manager.refresh_presence(user_id)
                 await websocket.send_text(json.dumps({"type": "pong"}))
+                continue
+            try:
+                payload = json.loads(data)
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            if payload.get("type") == "CHAT_TYPING":
+                await _handle_ws_chat_typing(user_id, payload)
     except WebSocketDisconnect:
-        ws_manager.disconnect(websocket)
+        try:
+            await _clear_ws_typing_on_disconnect(user_id)
+        finally:
+            ws_manager.disconnect(websocket)
     except Exception:
-        ws_manager.disconnect(websocket)
+        try:
+            await _clear_ws_typing_on_disconnect(user_id)
+        finally:
+            ws_manager.disconnect(websocket)

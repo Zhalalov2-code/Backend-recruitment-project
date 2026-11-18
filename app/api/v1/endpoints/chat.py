@@ -3,7 +3,7 @@ Production chat API: threads, messages, unread, mark-read, multipart uploads.
 """
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
 from sqlalchemy.orm import Session
 
 from ....core.database import get_db
@@ -24,7 +24,7 @@ from ....schemas.message import (
 )
 from ....services import chat_service
 from ....services.application_service import ws_status_updated
-from ....services.chat_email_service import notify_offline_recipients_by_email
+from ....services.chat_email_service import run_offline_chat_email_job
 
 router = APIRouter()
 
@@ -41,6 +41,7 @@ async def _notify_new_message(
     msg,
     app: Application,
     sender: User,
+    background_tasks: BackgroundTasks,
 ):
     payload = chat_service.ws_chat_message(
         msg, sender.full_name, sender.role, app.user_id
@@ -77,12 +78,13 @@ async def _notify_new_message(
             {uid},
         )
 
-    # Offline counterpart → email (SMTP); no-op if SMTP is not configured
-    try:
-        notify_offline_recipients_by_email(db, msg=msg, app=app, sender=sender)
-    except Exception:
-        # Never fail the chat send path because of mail
-        pass
+    # Offline counterpart → email in background (SMTP must not block the event loop)
+    background_tasks.add_task(
+        run_offline_chat_email_job,
+        msg.id,
+        app.id,
+        sender.id,
+    )
 
 
 @router.get("/threads", response_model=List[ChatThreadResponse])
@@ -136,7 +138,12 @@ def list_thread_messages(
     app = _get_app_or_404(db, app_id)
     require_app_access(user, app)
     return chat_service.list_messages_page(
-        db, app_id, before_id=before_id, limit=limit
+        db,
+        app_id,
+        viewer=user,
+        app=app,
+        before_id=before_id,
+        limit=limit,
     )
 
 
@@ -145,6 +152,7 @@ async def post_thread_message_json(
     app_id: int,
     data: MessageCreate,
     user: CurrentUser,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
     app = _get_app_or_404(db, app_id)
@@ -158,7 +166,7 @@ async def post_thread_message_json(
         file_name=data.file_name,
         issue_permit=data.issue_permit,
     )
-    await _notify_new_message(db, msg, app, user)
+    await _notify_new_message(db, msg, app, user, background_tasks)
     return chat_service.message_to_response(msg, user)
 
 
@@ -166,6 +174,7 @@ async def post_thread_message_json(
 async def post_thread_message_upload(
     app_id: int,
     user: CurrentUser,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     body: Optional[str] = Form(None),
     issue_permit: bool = Form(False),
@@ -193,7 +202,7 @@ async def post_thread_message_upload(
         file_name=file_name,
         issue_permit=issue_permit,
     )
-    await _notify_new_message(db, msg, app, user)
+    await _notify_new_message(db, msg, app, user, background_tasks)
     return chat_service.message_to_response(msg, user)
 
 
@@ -218,6 +227,17 @@ async def mark_thread_read(
             thread_unread=0,
         ),
         {user.id},
+    )
+    # Notify counterpart so their ticks flip to "read"
+    await ws_manager.notify_application_parties(
+        chat_service.ws_chat_read(
+            application_id=app.id,
+            reader_id=user.id,
+            last_read_message_id=int(row.last_read_message_id or 0),
+            app_user_id=app.user_id,
+        ),
+        app_user_id=app.user_id,
+        extra_user_ids={user.id},
     )
     return {
         "success": True,

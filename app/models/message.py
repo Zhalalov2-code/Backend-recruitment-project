@@ -18,7 +18,7 @@ class ApplicationMessage(Base):
         nullable=False,
     )
     sender_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id"),
+        ForeignKey("users.id", ondelete="CASCADE"),
         index=True,
         nullable=False,
     )

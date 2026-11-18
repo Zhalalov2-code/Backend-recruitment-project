@@ -1,4 +1,4 @@
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, ConfigDict, EmailStr
 from typing import List, Optional, Dict
 from datetime import datetime
 
@@ -83,8 +83,7 @@ class ApplicationListItem(BaseModel):
     residence_permit_message: Optional[str] = None
     residence_permit_issued_at: Optional[datetime] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class ApplicationListPage(BaseModel):
@@ -119,8 +118,7 @@ class ApplicationResponse(BaseModel):
     residence_permit_message: Optional[str] = None
     residence_permit_issued_at: Optional[datetime] = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class IssuePermitRequest(BaseModel):

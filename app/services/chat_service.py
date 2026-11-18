@@ -459,10 +459,188 @@ def mark_read(
     return row
 
 
+def peer_last_read_message_id(
+    db: Session,
+    *,
+    app: Application,
+    viewer: User,
+) -> int:
+    """
+    Read cursor of the counterpart for ticks:
+    - staff → driver's cursor
+    - driver → assigned peer manager, else max among staff readers
+    """
+    if is_staff(viewer):
+        if not app.user_id:
+            return 0
+        row = get_read_cursor(db, app.id, app.user_id)
+        return int(row.last_read_message_id or 0) if row else 0
+
+    own = get_read_cursor(db, app.id, viewer.id)
+    if own and own.peer_user_id:
+        row = get_read_cursor(db, app.id, own.peer_user_id)
+        return int(row.last_read_message_id or 0) if row else 0
+
+    staff_ids = [
+        int(uid)
+        for (uid,) in db.query(User.id)
+        .filter(User.role.in_(("hr", "admin")), User.is_active.is_(True))
+        .all()
+    ]
+    if not staff_ids:
+        return 0
+    rows = (
+        db.query(ApplicationChatRead.last_read_message_id)
+        .filter(
+            ApplicationChatRead.application_id == app.id,
+            ApplicationChatRead.user_id.in_(staff_ids),
+        )
+        .all()
+    )
+    return max((int(r[0] or 0) for r in rows), default=0)
+
+
+def ws_chat_read(
+    *,
+    application_id: int,
+    reader_id: int,
+    last_read_message_id: int,
+    app_user_id: int | None,
+) -> dict:
+    return {
+        "type": "CHAT_READ",
+        "data": {
+            "application_id": application_id,
+            "reader_id": reader_id,
+            "last_read_message_id": last_read_message_id,
+            "user_id": app_user_id,
+        },
+    }
+
+
+def ws_chat_typing(
+    *,
+    application_id: int,
+    user_id: int,
+    is_typing: bool,
+    app_user_id: int | None,
+) -> dict:
+    return {
+        "type": "CHAT_TYPING",
+        "data": {
+            "application_id": application_id,
+            "user_id": user_id,
+            "is_typing": bool(is_typing),
+            "app_user_id": app_user_id,
+        },
+    }
+
+
+# Cheap per-user guard before DB (blocks rotating application_id / stop floods)
+_TYPING_USER_BUCKETS: Dict[int, Deque[float]] = defaultdict(deque)
+TYPING_USER_RATE_PER_MINUTE = 60
+
+# After access OK: dedupe heartbeats / redundant stops
+# (user_id, application_id) -> (monotonic_ts, last_emitted_is_typing)
+_TYPING_LAST_EMIT: Dict[Tuple[int, int], Tuple[float, bool]] = {}
+_TYPING_ACTIVE: Dict[int, set[int]] = defaultdict(set)
+TYPING_HEARTBEAT_SECONDS = 2.0
+TYPING_STATE_TTL_SECONDS = 45.0
+
+
+def _prune_typing_state(now: float | None = None) -> None:
+    """Drop stale emit/active entries so long-lived workers do not grow forever."""
+    ts = time.monotonic() if now is None else now
+    stale_keys = [
+        key
+        for key, (emitted_at, _) in _TYPING_LAST_EMIT.items()
+        if ts - emitted_at > TYPING_STATE_TTL_SECONDS
+    ]
+    for key in stale_keys:
+        _TYPING_LAST_EMIT.pop(key, None)
+        uid, app_id = key
+        active = _TYPING_ACTIVE.get(uid)
+        if active:
+            active.discard(app_id)
+            if not active:
+                _TYPING_ACTIVE.pop(uid, None)
+
+
+def reset_typing_state_for_tests() -> None:
+    _TYPING_USER_BUCKETS.clear()
+    _TYPING_LAST_EMIT.clear()
+    _TYPING_ACTIVE.clear()
+
+
+def allow_typing_request(user_id: int) -> bool:
+    """Per-user rate limit for any CHAT_TYPING frame (true or false), before DB."""
+    from ..core.redis_client import get_redis
+
+    redis = get_redis()
+    if redis is not None:
+        try:
+            key = f"chat:typing:rate:{user_id}"
+            pipe = redis.pipeline()
+            pipe.incr(key)
+            pipe.expire(key, 60, nx=True)
+            count, _ = pipe.execute()
+            return int(count) <= TYPING_USER_RATE_PER_MINUTE
+        except Exception:
+            pass
+
+    now = time.time()
+    bucket = _TYPING_USER_BUCKETS[user_id]
+    while bucket and now - bucket[0] > 60:
+        bucket.popleft()
+    if len(bucket) >= TYPING_USER_RATE_PER_MINUTE:
+        return False
+    bucket.append(now)
+    return True
+
+
+def should_fanout_typing(user_id: int, application_id: int, is_typing: bool) -> bool:
+    """
+    After ACL succeeds: emit heartbeats at most every TYPING_HEARTBEAT_SECONDS,
+    skip redundant stops, track active typing for disconnect cleanup.
+    """
+    now = time.monotonic()
+    _prune_typing_state(now)
+    key = (user_id, application_id)
+    last = _TYPING_LAST_EMIT.get(key)
+
+    if is_typing:
+        if last is not None and last[1] is True and (now - last[0]) < TYPING_HEARTBEAT_SECONDS:
+            return False
+        _TYPING_LAST_EMIT[key] = (now, True)
+        _TYPING_ACTIVE[user_id].add(application_id)
+        return True
+
+    # stop
+    was_active = application_id in _TYPING_ACTIVE.get(user_id, set())
+    last_was_true = last is not None and last[1] is True
+    _TYPING_ACTIVE.get(user_id, set()).discard(application_id)
+    if user_id in _TYPING_ACTIVE and not _TYPING_ACTIVE[user_id]:
+        _TYPING_ACTIVE.pop(user_id, None)
+    if not was_active and not last_was_true:
+        return False
+    _TYPING_LAST_EMIT[key] = (now, False)
+    return True
+
+
+def pop_active_typing_apps(user_id: int) -> list[int]:
+    """Take application ids this user was typing in (for disconnect cleanup)."""
+    apps = sorted(_TYPING_ACTIVE.pop(user_id, set()))
+    for app_id in apps:
+        _TYPING_LAST_EMIT.pop((user_id, app_id), None)
+    return apps
+
+
 def list_messages_page(
     db: Session,
     app_id: int,
     *,
+    viewer: User,
+    app: Application,
     before_id: int | None = None,
     limit: int = CHAT_PAGE_DEFAULT,
 ) -> MessagePage:
@@ -486,7 +664,12 @@ def list_messages_page(
     rows.reverse()  # chronological for UI
     items = [message_to_response(msg, sender) for msg, sender in rows]
     next_before = items[0].id if has_more and items else None
-    return MessagePage(items=items, has_more=has_more, next_before_id=next_before)
+    return MessagePage(
+        items=items,
+        has_more=has_more,
+        next_before_id=next_before,
+        peer_last_read_message_id=peer_last_read_message_id(db, app=app, viewer=viewer),
+    )
 
 
 def _message_preview(msg: ApplicationMessage) -> str | None:
@@ -499,11 +682,20 @@ def _message_preview(msg: ApplicationMessage) -> str | None:
     return None
 
 
+def _latest_own_application(db: Session, user: User) -> Application | None:
+    return (
+        db.query(Application)
+        .filter(Application.user_id == user.id)
+        .order_by(Application.id.desc())
+        .first()
+    )
+
+
 def build_threads(db: Session, user: User) -> List[ChatThreadResponse]:
     """
     Chat list =
-      - applications with at least one active message (staff: all; driver: own)
-      - OR empty chats the current user explicitly opened (chat_read cursor)
+      - staff: applications with messages OR empty chats the manager opened
+      - driver: always their latest application support thread (no contact picker)
     """
     latest_ids_sq = (
         db.query(
@@ -536,6 +728,14 @@ def build_threads(db: Session, user: User) -> List[ChatThreadResponse]:
         int(row[0])
         for row in opened_q.all()
     }
+
+    # Drivers always have one support chat on their latest application
+    if not is_staff(user):
+        own_app = _latest_own_application(db, user)
+        if own_app:
+            ensure_thread_opened(db, own_app.id, user.id)
+            app_ids.add(own_app.id)
+
     if not app_ids:
         return []
 
@@ -663,86 +863,52 @@ def unread_summary(db: Session, user: User) -> UnreadSummary:
 
 
 def list_contacts(db: Session, user: User) -> List[ChatContact]:
-    """Users available to start a chat with (batch queries, no per-row N+1)."""
-    if is_staff(user):
-        # Latest application id per driver
-        latest_app_sq = (
-            db.query(
-                Application.user_id.label("user_id"),
-                func.max(Application.id).label("max_app_id"),
-            )
-            .filter(Application.user_id.isnot(None))
-            .group_by(Application.user_id)
-            .subquery()
+    """Managers only: drivers available to open from the inbox."""
+    if not is_staff(user):
+        raise HTTPException(
+            status_code=403,
+            detail="Only managers can browse chat contacts",
         )
-        active_chat_sq = (
-            db.query(ApplicationMessage.application_id)
-            .filter(ApplicationMessage.deleted_at.is_(None))
-            .distinct()
-            .subquery()
-        )
-        rows = (
-            db.query(User, Application, active_chat_sq.c.application_id)
-            .join(latest_app_sq, latest_app_sq.c.user_id == User.id)
-            .join(Application, Application.id == latest_app_sq.c.max_app_id)
-            .outerjoin(
-                active_chat_sq,
-                active_chat_sq.c.application_id == Application.id,
-            )
-            .filter(User.role == "user", User.is_active.is_(True))
-            .order_by(User.full_name.asc())
-            .all()
-        )
-        return [
-            ChatContact(
-                user_id=driver.id,
-                full_name=driver.full_name,
-                email=driver.email,
-                phone=driver.phone,
-                role=driver.role,
-                application_id=app.id,
-                application_status=app.status,
-                has_active_chat=active_id is not None,
-            )
-            for driver, app, active_id in rows
-        ]
 
-    # Driver → manager / admin contacts; chat opens on driver's latest application
-    own_app = (
-        db.query(Application)
-        .filter(Application.user_id == user.id)
-        .order_by(Application.id.desc())
-        .first()
-    )
-    has_chat = False
-    if own_app:
-        has_chat = (
-            db.query(ApplicationMessage.id)
-            .filter(
-                ApplicationMessage.application_id == own_app.id,
-                ApplicationMessage.deleted_at.is_(None),
-            )
-            .first()
-            is not None
+    latest_app_sq = (
+        db.query(
+            Application.user_id.label("user_id"),
+            func.max(Application.id).label("max_app_id"),
         )
-    staff_users = (
-        db.query(User)
-        .filter(User.role.in_(("hr", "admin")), User.is_active.is_(True))
+        .filter(Application.user_id.isnot(None))
+        .group_by(Application.user_id)
+        .subquery()
+    )
+    active_chat_sq = (
+        db.query(ApplicationMessage.application_id)
+        .filter(ApplicationMessage.deleted_at.is_(None))
+        .distinct()
+        .subquery()
+    )
+    rows = (
+        db.query(User, Application, active_chat_sq.c.application_id)
+        .join(latest_app_sq, latest_app_sq.c.user_id == User.id)
+        .join(Application, Application.id == latest_app_sq.c.max_app_id)
+        .outerjoin(
+            active_chat_sq,
+            active_chat_sq.c.application_id == Application.id,
+        )
+        .filter(User.role == "user", User.is_active.is_(True))
         .order_by(User.full_name.asc())
         .all()
     )
     return [
         ChatContact(
-            user_id=staff.id,
-            full_name=staff.full_name,
-            email=staff.email,
-            phone=staff.phone,
-            role=staff.role,
-            application_id=own_app.id if own_app else None,
-            application_status=own_app.status if own_app else None,
-            has_active_chat=has_chat,
+            user_id=driver.id,
+            full_name=driver.full_name,
+            email=driver.email,
+            phone=driver.phone,
+            role=driver.role,
+            application_id=app.id,
+            application_status=app.status,
+            has_active_chat=active_id is not None,
         )
-        for staff in staff_users
+        for driver, app, active_id in rows
     ]
 
 
@@ -753,36 +919,27 @@ def open_thread_for_user(
     target_user_id: int,
     application_id: int | None = None,
 ) -> ChatThreadResponse:
-    """Resolve/open a chat thread for the selected contact (no message yet)."""
+    """Managers only: open (possibly empty) chat with a driver."""
+    if not is_staff(current):
+        raise HTTPException(
+            status_code=403,
+            detail="Drivers use a single support chat; managers open contacts from the inbox",
+        )
+
     target = db.query(User).filter(User.id == target_user_id, User.is_active.is_(True)).first()
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
+    if target.role != "user":
+        raise HTTPException(status_code=400, detail="Select a driver to start a chat")
 
-    if is_staff(current):
-        if target.role != "user":
-            raise HTTPException(status_code=400, detail="Select a driver to start a chat")
-        q = db.query(Application).filter(Application.user_id == target.id)
-        if application_id is not None:
-            q = q.filter(Application.id == application_id)
-        app = q.order_by(Application.id.desc()).first()
-        if not app:
-            raise HTTPException(status_code=404, detail="No application found for this user")
-    else:
-        if target.role not in ("hr", "admin"):
-            raise HTTPException(status_code=400, detail="Select a manager contact to start a chat")
-        app = (
-            db.query(Application)
-            .filter(Application.user_id == current.id)
-            .order_by(Application.id.desc())
-            .first()
-        )
-        if not app:
-            raise HTTPException(
-                status_code=400,
-                detail="Submit an application before starting a chat",
-            )
+    q = db.query(Application).filter(Application.user_id == target.id)
+    if application_id is not None:
+        q = q.filter(Application.id == application_id)
+    app = q.order_by(Application.id.desc()).first()
+    if not app:
+        raise HTTPException(status_code=404, detail="No application found for this user")
 
-    # Persist open empty chats + remember the contact (peer) for the list title
+    # Remember driver as peer for the manager list title (assignment happens on first reply)
     ensure_thread_opened(db, app.id, current.id, peer_user_id=target.id)
 
     last_msg = (
@@ -798,7 +955,6 @@ def open_thread_for_user(
     if last_msg and last_msg.sender_id:
         last_sender = db.query(User).filter(User.id == last_msg.sender_id).first()
 
-    # Always show the selected contact's account name (form name can be wrong)
     display_name = target.full_name or app.full_name
     display_email = target.email or app.email
     display_phone = target.phone or app.phone
@@ -816,6 +972,35 @@ def open_thread_for_user(
         last_sender_id=last_msg.sender_id if last_msg else None,
         last_sender_role=last_sender.role if last_sender else None,
     )
+
+
+def _bind_first_responder_peer(
+    db: Session,
+    *,
+    app: Application,
+    staff: User,
+) -> None:
+    """First manager message on a thread becomes the driver's assigned contact."""
+    if not app.user_id or app.user_id == staff.id:
+        return
+    driver_row = get_read_cursor(db, app.id, app.user_id)
+    if driver_row:
+        if not driver_row.peer_user_id:
+            driver_row.peer_user_id = staff.id
+    else:
+        db.add(
+            ApplicationChatRead(
+                application_id=app.id,
+                user_id=app.user_id,
+                last_read_message_id=0,
+                peer_user_id=staff.id,
+                last_read_at=datetime.now(timezone.utc),
+            )
+        )
+    staff_row = get_read_cursor(db, app.id, staff.id)
+    if staff_row and not staff_row.peer_user_id:
+        staff_row.peer_user_id = app.user_id
+
 
 
 def create_message(
@@ -918,11 +1103,16 @@ def create_message(
                 user_id=user.id,
                 last_read_message_id=msg.id,
                 last_read_at=now,
+                peer_user_id=app.user_id if is_staff(user) and app.user_id else None,
             )
         )
     else:
         cursor.last_read_message_id = msg.id
         cursor.last_read_at = now
+
+    # First manager reply assigns that manager as the driver's contact
+    if is_staff(user):
+        _bind_first_responder_peer(db, app=app, staff=user)
 
     db.commit()
     db.refresh(msg)

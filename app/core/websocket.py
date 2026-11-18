@@ -26,9 +26,48 @@ class ConnectionManager:
         # socket -> краткие данные пользователя
         self.active: dict[WebSocket, dict[str, Any]] = {}
         self._redis_task: Optional[asyncio.Task] = None
+        self._async_redis: Any = None
 
     def _presence_key(self, user_id: int) -> str:
         return f"portus:ws:online:{user_id}"
+
+    async def _ensure_async_redis(self):
+        """Reuse one async Redis client/pool for publish + pubsub listener."""
+        if self._async_redis is not None:
+            return self._async_redis
+        url = (settings.REDIS_URL or "").strip()
+        if not url:
+            return None
+        try:
+            import redis.asyncio as aioredis
+        except ImportError:
+            logger.warning("redis package missing; WS cross-worker fanout disabled")
+            return None
+        try:
+            self._async_redis = aioredis.from_url(url, decode_responses=True)
+            await self._async_redis.ping()
+            logger.info("WS async Redis client ready")
+            return self._async_redis
+        except Exception as exc:
+            logger.warning("WS async Redis connect failed: %s", exc)
+            self._async_redis = None
+            return None
+
+    async def close(self) -> None:
+        """Cancel listener and close the shared async Redis client (app lifespan)."""
+        if self._redis_task and not self._redis_task.done():
+            self._redis_task.cancel()
+            try:
+                await self._redis_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._redis_task = None
+        if self._async_redis is not None:
+            try:
+                await self._async_redis.aclose()
+            except Exception as exc:
+                logger.warning("WS async Redis close failed: %s", exc)
+            self._async_redis = None
 
     def _mark_presence(self, user_id: int, *, delta: int) -> None:
         """Track online users across workers via Redis connection counter + TTL."""
@@ -113,33 +152,40 @@ class ConnectionManager:
         self._redis_task = loop.create_task(self._redis_listen_loop())
 
     async def _redis_listen_loop(self):
-        url = (settings.REDIS_URL or "").strip()
-        if not url:
-            return
-        try:
-            import redis.asyncio as aioredis
-        except ImportError:
-            logger.warning("redis package missing; WS cross-worker fanout disabled")
-            return
-
         while True:
             try:
-                client = aioredis.from_url(url, decode_responses=True)
+                client = await self._ensure_async_redis()
+                if client is None:
+                    await asyncio.sleep(5)
+                    continue
                 pubsub = client.pubsub()
                 await pubsub.subscribe(WS_CHANNEL)
                 logger.info("WS Redis listener subscribed to %s", WS_CHANNEL)
-                async for raw in pubsub.listen():
-                    if raw is None or raw.get("type") != "message":
-                        continue
+                try:
+                    async for raw in pubsub.listen():
+                        if raw is None or raw.get("type") != "message":
+                            continue
+                        try:
+                            envelope = json.loads(raw["data"])
+                        except (TypeError, json.JSONDecodeError):
+                            continue
+                        await self._dispatch_envelope(envelope, from_redis=True)
+                finally:
                     try:
-                        envelope = json.loads(raw["data"])
-                    except (TypeError, json.JSONDecodeError):
-                        continue
-                    await self._dispatch_envelope(envelope, from_redis=True)
+                        await pubsub.aclose()
+                    except Exception:
+                        pass
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning("WS Redis listener error: %s; retry in 3s", exc)
+                # Drop broken client so the next loop recreates the pool
+                if self._async_redis is not None:
+                    try:
+                        await self._async_redis.aclose()
+                    except Exception:
+                        pass
+                    self._async_redis = None
                 await asyncio.sleep(3)
 
     async def _dispatch_envelope(self, envelope: dict[str, Any], *, from_redis: bool):
@@ -161,20 +207,21 @@ class ConnectionManager:
             )
 
     async def _publish(self, envelope: dict[str, Any]) -> bool:
-        url = (settings.REDIS_URL or "").strip()
-        if not url:
-            return False
         try:
-            import redis.asyncio as aioredis
-
-            client = aioredis.from_url(url, decode_responses=True)
-            try:
-                await client.publish(WS_CHANNEL, json.dumps(envelope, ensure_ascii=False))
-            finally:
-                await client.aclose()
+            client = await self._ensure_async_redis()
+            if client is None:
+                return False
+            await client.publish(WS_CHANNEL, json.dumps(envelope, ensure_ascii=False))
             return True
         except Exception as exc:
             logger.warning("WS Redis publish failed: %s", exc)
+            # Force reconnect on next call
+            if self._async_redis is not None:
+                try:
+                    await self._async_redis.aclose()
+                except Exception:
+                    pass
+                self._async_redis = None
             return False
 
     async def _send(self, connections: Iterable[WebSocket], message: dict[str, Any]):

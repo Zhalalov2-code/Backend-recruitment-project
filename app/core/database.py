@@ -81,6 +81,34 @@ def migrate_chat_schema(bind=engine):
             _add_column_if_missing(connection, "application_messages", "attachment_size", "INTEGER", cols)
             _add_column_if_missing(connection, "application_messages", "deleted_at", "TIMESTAMP", cols)
             _add_column_if_missing(connection, "application_messages", "updated_at", "TIMESTAMP", cols)
+            # Existing DBs may lack ON DELETE CASCADE on sender_id (user delete IntegrityError)
+            if connection.dialect.name == "postgresql":
+                delete_rule = connection.execute(
+                    text(
+                        "SELECT rc.delete_rule "
+                        "FROM information_schema.referential_constraints rc "
+                        "JOIN information_schema.key_column_usage kcu "
+                        "  ON rc.constraint_name = kcu.constraint_name "
+                        " AND rc.constraint_schema = kcu.constraint_schema "
+                        "WHERE kcu.table_name = 'application_messages' "
+                        "  AND kcu.column_name = 'sender_id' "
+                        "LIMIT 1"
+                    )
+                ).scalar()
+                if delete_rule != "CASCADE":
+                    connection.execute(
+                        text(
+                            "ALTER TABLE application_messages "
+                            "DROP CONSTRAINT IF EXISTS application_messages_sender_id_fkey"
+                        )
+                    )
+                    connection.execute(
+                        text(
+                            "ALTER TABLE application_messages "
+                            "ADD CONSTRAINT application_messages_sender_id_fkey "
+                            "FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE"
+                        )
+                    )
 
         # create_all handles new tables; index uniqueness for reads if table already existed without constraint
         if "application_chat_reads" in tables:

@@ -92,12 +92,13 @@ REST + WebSocket вокруг заявки (`application_id` = один тред
 
 Поведение:
 
-- В списке и шапке показывается **имя аккаунта контакта** (`User.full_name` / `peer_user_id`), а не имя из формы анкеты и не имя текущего пользователя.
-- Пустой только что открытый чат сохраняется через `application_chat_reads` (в т.ч. `peer_user_id`) и не пропадает после refresh.
-- Удаление чата убирает тред из списка у обеих сторон (не soft-delete сообщений).
-- PDF вложений/анкеты можно открыть с `?token=` JWT, если браузер не шлёт `Authorization`.
+- **Менеджеры**: inbox по заявкам, `contacts` + `POST /threads` для открытия чата с водителем.
+- **Водители**: один support-чат по последней заявке, без выбора контакта; первый ответивший менеджер записывается в `peer_user_id` и показывается в шапке.
+- В списке/шапке — **имя аккаунта контакта** (`User.full_name` / `peer_user_id`), не имя из формы анкеты.
+- Удаление чата жёстко чистит сообщения/курсоры; у водителя пустой support-тред снова доступен.
+- PDF можно открыть с `?token=` JWT, если браузер не шлёт `Authorization`.
 
-WS-события: `CHAT_MESSAGE`, `CHAT_UNREAD`, `CHAT_MESSAGE_UPDATED`, `CHAT_MESSAGE_DELETED`, `CHAT_THREAD_CLEARED`.
+WS-события: `CHAT_MESSAGE`, `CHAT_UNREAD`, `CHAT_MESSAGE_UPDATED`, `CHAT_MESSAGE_DELETED`, `CHAT_THREAD_CLEARED`, `CHAT_READ`, `CHAT_TYPING` (клиент → сервер → пиры; ACL + per-user rate limit + heartbeat dedupe; `false` на disconnect).
 
 ### Email при офлайн-чате
 

@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class MessageCreate(BaseModel):
@@ -16,6 +16,8 @@ class MessageUpdate(BaseModel):
 
 
 class MessageResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     application_id: int
     sender_id: int
@@ -31,14 +33,13 @@ class MessageResponse(BaseModel):
     updated_at: Optional[datetime] = None
     deleted_at: Optional[datetime] = None
 
-    class Config:
-        from_attributes = True
-
 
 class MessagePage(BaseModel):
     items: List[MessageResponse]
     has_more: bool = False
     next_before_id: Optional[int] = None
+    # Counterpart's read cursor — for WhatsApp-style ticks on own messages
+    peer_last_read_message_id: Optional[int] = None
 
 
 class ChatThreadResponse(BaseModel):
