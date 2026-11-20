@@ -44,6 +44,7 @@ class MessagePage(BaseModel):
 
 class ChatThreadResponse(BaseModel):
     application_id: int
+    tracking_number: Optional[str] = None
     full_name: Optional[str] = None
     email: Optional[str] = None
     phone: Optional[str] = None
@@ -72,6 +73,7 @@ class ChatContact(BaseModel):
     phone: Optional[str] = None
     role: str
     application_id: Optional[int] = None
+    tracking_number: Optional[str] = None
     application_status: Optional[str] = None
     has_active_chat: bool = False
 

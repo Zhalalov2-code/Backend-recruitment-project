@@ -155,7 +155,8 @@ def notify_offline_recipients_by_email(
     sender_name = (sender.full_name or "").strip() or sender.email
     # Inbox "From" shows the real person (manager/driver), mailbox stays SMTP_FROM
     from_display = sender_name
-    app_label = app.full_name or f"#{app.id}"
+    tracking = (app.tracking_number or "").strip() or f"#{app.id}"
+    app_label = app.full_name or tracking
 
     sent = 0
     for user in recipients:
@@ -165,11 +166,11 @@ def notify_offline_recipients_by_email(
             )
             continue
 
-        subject = f"{sender_name}: новое сообщение — {app_label}"
+        subject = f"{sender_name}: новое сообщение — {tracking}"
         text_body = (
             f"Здравствуйте, {user.full_name}!\n\n"
             f"Вам написал(а) {sender_name} "
-            f"по заявке #{app.id} ({app_label}).\n\n"
+            f"по делу {tracking} ({app_label}).\n\n"
             f"Сообщение:\n{preview}\n\n"
             f"Открыть чат: {chat_url}\n\n"
             f"— {sender_name} · PORTUS\n"
@@ -179,7 +180,7 @@ def notify_offline_recipients_by_email(
 <html><body style="font-family:sans-serif;line-height:1.5;color:#0f172a">
   <p>Здравствуйте, <strong>{html.escape(user.full_name or '')}</strong>!</p>
   <p>Вам написал(а) <strong>{html.escape(sender_name)}</strong>
-     по заявке <strong>#{app.id}</strong>
+     по делу <strong>{html.escape(tracking)}</strong>
      ({html.escape(app_label)}).</p>
   <blockquote style="margin:16px 0;padding:12px 16px;background:#f8fafc;border-left:4px solid #1e3a8a">
     {safe_preview}

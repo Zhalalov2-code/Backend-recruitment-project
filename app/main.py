@@ -14,6 +14,7 @@ from .core.database import (
     migrate_application_schema,
     migrate_chat_schema,
     migrate_performance_indexes,
+    backfill_tracking_numbers,
     SessionLocal,
 )
 from .core.websocket import ws_manager
@@ -30,6 +31,7 @@ migrate_firebase_auth_schema()
 migrate_application_schema()
 migrate_chat_schema()
 migrate_performance_indexes()
+backfill_tracking_numbers()
 
 PURGE_INTERVAL_SECONDS = 6 * 60 * 60  # every 6 hours
 

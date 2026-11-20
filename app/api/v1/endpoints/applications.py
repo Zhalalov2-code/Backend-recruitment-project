@@ -50,6 +50,7 @@ from ....services.application_service import (
     ws_app_updated,
     ws_status_updated,
 )
+from ....services.tracking import generate_tracking_number
 
 router = APIRouter()
 
@@ -83,6 +84,7 @@ async def submit_application(
 
     new_app = Application(
         user_id=user_id,
+        tracking_number=generate_tracking_number(db),
         fee_tier=data.fee_tier,
         full_name=data.full_name,
         phone=data.phone,
@@ -147,16 +149,19 @@ async def submit_application(
     db.refresh(new_app)
     await ws_manager.broadcast(ws_app_created(new_app))
 
+    tracking = new_app.tracking_number or f"#{new_app.id}"
     return {
         "success": True,
         "application_id": new_app.id,
+        "tracking_number": new_app.tracking_number,
         "status": new_app.status,
-        "message": f"Анкета #{new_app.id} успешно подана и сохранена в базе данных",
+        "message": f"Анкета успешно подана. Номер дела: {tracking}",
     }
 
 
 _LIST_COLUMNS = (
     Application.id,
+    Application.tracking_number,
     Application.created_at,
     Application.status,
     Application.full_name,
@@ -187,6 +192,7 @@ def _list_page(query, *, limit: int, offset: int) -> ApplicationListPage:
     items = [
         ApplicationListItem(
             id=row.id,
+            tracking_number=row.tracking_number,
             created_at=row.created_at,
             status=row.status,
             full_name=row.full_name,

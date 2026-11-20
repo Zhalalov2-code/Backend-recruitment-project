@@ -153,6 +153,7 @@ def ws_app_created(app: Application) -> dict:
         "type": "APPLICATION_CREATED",
         "data": {
             "id": app.id,
+            "tracking_number": app.tracking_number,
             "status": app.status,
             "fee_tier": app.fee_tier,
             "created_at": app.created_at.isoformat() if app.created_at else None,
@@ -166,6 +167,7 @@ def ws_status_updated(app: Application) -> dict:
         "type": "STATUS_UPDATED",
         "data": {
             "id": app.id,
+            "tracking_number": app.tracking_number,
             "status": app.status,
             "user_id": app.user_id,
             "cancelled_at": app.cancelled_at.isoformat() if app.cancelled_at else None,
@@ -178,6 +180,7 @@ def ws_app_updated(app: Application) -> dict:
         "type": "APPLICATION_UPDATED",
         "data": {
             "id": app.id,
+            "tracking_number": app.tracking_number,
             "status": app.status,
             "fee_tier": app.fee_tier,
             "user_id": app.user_id,

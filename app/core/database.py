@@ -52,7 +52,7 @@ def migrate_firebase_auth_schema(bind=engine):
 
 
 def migrate_application_schema(bind=engine):
-    """Add residence-permit issue fields to older application tables."""
+    """Add residence-permit / tracking fields to older application tables."""
     inspector = inspect(bind)
     if "applications" not in inspector.get_table_names():
         return
@@ -68,6 +68,47 @@ def migrate_application_schema(bind=engine):
             "TIMESTAMP",
             app_columns,
         )
+        _add_column_if_missing(
+            connection,
+            "applications",
+            "tracking_number",
+            "VARCHAR(32)",
+            app_columns,
+        )
+        connection.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_applications_tracking_number "
+                "ON applications (tracking_number)"
+            )
+        )
+
+
+def backfill_tracking_numbers(bind=engine):
+    """Assign PRT-###### codes to existing applications that lack a tracking number."""
+    from ..models.application import Application
+    from ..services.tracking import format_legacy_tracking
+
+    Session = sessionmaker(bind=bind)
+    db = Session()
+    try:
+        missing = (
+            db.query(Application)
+            .filter(
+                (Application.tracking_number.is_(None))
+                | (Application.tracking_number == "")
+            )
+            .all()
+        )
+        if not missing:
+            return
+        for app in missing:
+            app.tracking_number = format_legacy_tracking(app.id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 def migrate_chat_schema(bind=engine):

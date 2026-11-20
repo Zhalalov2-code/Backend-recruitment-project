@@ -67,6 +67,7 @@ class ApplicationCreate(BaseModel):
 class ApplicationListItem(BaseModel):
     """Lean row for dashboard lists (no heavy media TEXT columns)."""
     id: int
+    tracking_number: Optional[str] = None
     created_at: Optional[datetime] = None
     status: Optional[str] = "NEW"
     full_name: Optional[str] = None
@@ -96,6 +97,7 @@ class ApplicationListPage(BaseModel):
 
 class ApplicationResponse(BaseModel):
     id: int
+    tracking_number: Optional[str] = None
     created_at: Optional[datetime] = None
     status: Optional[str] = "NEW"
     full_name: Optional[str] = None

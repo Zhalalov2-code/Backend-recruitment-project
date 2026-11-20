@@ -828,6 +828,7 @@ def build_threads(db: Session, user: User) -> List[ChatThreadResponse]:
         threads.append(
             ChatThreadResponse(
                 application_id=app.id,
+                tracking_number=app.tracking_number,
                 full_name=display_name,
                 email=display_email,
                 phone=display_phone,
@@ -905,6 +906,7 @@ def list_contacts(db: Session, user: User) -> List[ChatContact]:
             phone=driver.phone,
             role=driver.role,
             application_id=app.id,
+            tracking_number=app.tracking_number,
             application_status=app.status,
             has_active_chat=active_id is not None,
         )
@@ -961,6 +963,7 @@ def open_thread_for_user(
 
     return ChatThreadResponse(
         application_id=app.id,
+        tracking_number=app.tracking_number,
         full_name=display_name,
         email=display_email,
         phone=display_phone,
